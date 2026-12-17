@@ -53,12 +53,17 @@ if [ "$APP_ID" != dev.idroid.panel ]; then
   mkdir -p "$O/man"
   sed -e "s/dev\.idroid\.panel/$APP_ID/g" \
       -e 's/android:name="\./android:name="dev.idroid.panel./g' \
+      -e 's/android:targetActivity="\./android:targetActivity="dev.idroid.panel./g' \
       -e 's/android:label="iDroid"/android:label="iDroid fork"/' \
       "$MANIFEST" > "$O/man/AndroidManifest.xml"
   MANIFEST="$O/man/AndroidManifest.xml"
-  # The launcher's shortcut names the settings' activity by package (res/xml/shortcuts.xml).
+  # The launcher's shortcut (res/xml/shortcuts.xml) names the settings' activity: only its
+  # targetPackage is this app's id, targetClass stays the Java class, which keeps the
+  # upstream package (rewriting it too would name a class that does not exist, and the
+  # launcher's "settings" entry would do nothing).
   cp -R app/res "$O/man/res"
-  sed "s/dev\.idroid\.panel/$APP_ID/g" "$O/man/res/xml/shortcuts.xml" > "$O/man/shortcuts.xml"
+  sed 's|android:targetPackage="dev\.idroid\.panel"|android:targetPackage="'"$APP_ID"'"|' \
+      "$O/man/res/xml/shortcuts.xml" > "$O/man/shortcuts.xml"
   mv "$O/man/shortcuts.xml" "$O/man/res/xml/shortcuts.xml"
   RES="$O/man/res"
 fi
