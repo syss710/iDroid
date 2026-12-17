@@ -110,7 +110,13 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
-(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
+# A2DP's SBC decoder (BlueZ, work/bt/sbc-2.1) and the USB adapter's voice path, which the
+# Bluetooth transport uses (BluetoothLink, docs/bluetooth.md).
+sh scripts/build-bluetooth-sbc.sh "$O" "$CC"
+"$CC" -O2 -Wall -Wextra -shared -fPIC -Wl,-z,max-page-size=16384 \
+  -o "$O/lib/arm64-v8a/libidroidvoice.so" app/jni/usb_voice.c
+(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so \
+  lib/arm64-v8a/libidroidrelay.so lib/arm64-v8a/libidroidvoice.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets

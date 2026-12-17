@@ -5,6 +5,10 @@
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- The guest's virtual controller drives this phone's own Bluetooth radio. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />

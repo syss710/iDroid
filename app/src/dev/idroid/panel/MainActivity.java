@@ -303,6 +303,7 @@ public final class MainActivity extends Activity {
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
         sentVolume = getSharedPreferences("volume", MODE_PRIVATE).getFloat("sent", -1);
         Device device = Device.current(this);
+        if (device == Device.PHONE) BluetoothLink.start(this);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
         lastDensityDpi = getResources().getConfiguration().densityDpi;

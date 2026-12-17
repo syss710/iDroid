@@ -240,6 +240,9 @@ final class Kernel {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
+            // iOS gets the phone's own radio through the panel (BluetoothLink): no controller
+            // was published before, and bluetoothd gave up on a chip that was never there.
+            if (!extra.contains("--usb-bluetooth") && BluetoothLink.available(c)) cmd.add("--android-bluetooth");
         }
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
@@ -281,11 +284,12 @@ final class Kernel {
         }
         try {
             LogShare.beforeBoot(home);
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder builder = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            if (cmd.contains("--android-bluetooth")) BluetoothLink.configure(c, builder);
+            process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;

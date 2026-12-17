@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.idroid.panel;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
+
+/**
+ * The Bluetooth address this phone presents to the guest.
+ *
+ * <p>Android redacts the radio's own address, so the panel cannot read it. The guest's virtual
+ * controller publishes the address provisioned here instead, which keeps one radio: a device
+ * that paired with the host addresses the same address inside iOS. Unset, the controller keeps
+ * the model address it was built with.
+ */
+final class RadioAddress {
+  private static final String NAME = "bluetooth-address";
+  // The CarPlay work used this file for the same address; keep reading it.
+  private static final String LEGACY = "carplay-phone";
+
+  static String normalize(String text) {
+    String s = text.trim().toUpperCase(Locale.ROOT);
+    if (!s.matches("[0-9A-F]{12}|[0-9A-F]{2}([:-])[0-9A-F]{2}(?:\\1[0-9A-F]{2}){4}"))
+      return null;
+    s = s.replace(":", "").replace("-", "");
+    return s.equals("000000000000") || s.equals("FFFFFFFFFFFF") || s.equals("020000000000") ? null : s;
+  }
+
+  static String read(File home) {
+    String found = readFile(new File(home, NAME), 20);
+    return found != null ? found : readFile(new File(home, LEGACY), 20);
+  }
+
+  private static String readFile(File file, long limit) {
+    if (!file.isFile() || file.length() > limit) return null;
+    try {
+      return normalize(new String(Files.readAllBytes(file.toPath()), StandardCharsets.US_ASCII));
+    } catch (IOException unavailable) {
+      return null;
+    }
+  }
+
+  /** Writes the address atomically, or clears it when {@code value} is null. */
+  static boolean write(File home, String value) throws IOException {
+    File file = new File(home, NAME);
+    if (value == null) {
+      Files.deleteIfExists(file.toPath());
+      return true;
+    }
+    String address = normalize(value);
+    if (address == null) return false;
+    File temp = File.createTempFile(NAME, ".tmp", home);
+    try {
+      Files.write(temp.toPath(), address.getBytes(StandardCharsets.US_ASCII));
+      Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING);
+    } finally {
+      temp.delete();
+    }
+    return true;
+  }
+
+  private RadioAddress() {}
+}
