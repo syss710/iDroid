@@ -33,6 +33,7 @@
 #include "aks.h"
 #include "acm.h"
 #include "battery.h"
+#include "bluetooth.h"
 #include "commpage.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -650,14 +651,54 @@ void add_virtual_services() {
     publish(std::move(disk));
   }
 
-  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
-  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
+  // bluetoothd looks for the controller's bus on the registry before it opens the HCI
+  // transport: the HAL that names the chip, the module, and the converged-IPC channels
+  // (rom, hci) its commands travel on. The guest brings its own chip image; no blob is
+  // here, and nothing of it is executed (the rom channel answers a transfer only).
+  if (bluetooth::enabled()) {
+    // One radio: the address the host provisioned is the controller's, in the registry
+    // (mac-address-bluetooth0, from fwprep's device tree) and in HCI (bluetooth.cpp).
+    uint8_t phone[6];
+    if (bluetooth::paired_phone(phone)) {
+      for (auto& entry : g_nodes)
+        for (auto& [key, value] : entry.props.dict)
+          if (key == "mac-address-bluetooth0" && value.t == Value::kData && value.s.size() == 6)
+            value.s.assign(reinterpret_cast<const char*>(phone), 6);
+    }
+    auto service = [&](const char* name, Value props) {
+      Node node;
+      node.name = node.cls = name;
+      node.chain = {name, "IOService", "IORegistryEntry", "OSObject"};
+      if (node.cls == "AppleConvergedIPCOLYBTControl") node.chain.insert(node.chain.begin() + 1, "AppleConvergedIPCControl");
+      node.props = std::move(props);
+      node.props.t = Value::kDict;
+      node.props.dict.emplace_back("IOClass", str(name));
+      publish(std::move(node));
+    };
+    Value chip, hw, hal;
+    chip.t = Value::kNumber;
+    chip.num = 0x4387;
+    hw.t = Value::kDict;
+    hw.dict = {{"C", chip}, {"s", str("C2")}, {"P", str("Koa")}, {"V", str("USI")}};
+    hal.dict.emplace_back("HWIdentifiers", std::move(hw));
+    service("AppleOLYHAL", std::move(hal));
+    service("AppleBluetoothModule", {});
+    service("AppleConvergedIPCOLYBTControl", {});
+    for (const char* protocol : {"rom", "hci"}) {
+      Value props;
+      props.dict.emplace_back("ACIPCInterfaceProtocol", str(protocol));
+      service("AppleConvergedIPCInterface", std::move(props));
+    }
+  }
+
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   auto flag = [](bool b) {
     Value v;
     v.t = Value::kBool;
@@ -3761,11 +3802,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       bool async = rq.id == 2866;
+      uint64_t async_refs[8] = {};
+      uint32_t nref = 0;
       if (async) {
-        // (wake_port, reference[*:8], ...): the completion would go to wake_port with
-        // the reference; nothing here completes later, so both are dropped.
-        uint32_t nref = rd.u32();
-        for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
+        // (wake_port, reference[*:8], ...): a completion would go to wake_port with the
+        // reference. Only the Bluetooth ROM channel completes later (below); every other
+        // method here answers at once, so their references go unused.
+        nref = rd.u32();
+        if (nref > 8) { out.ret = kIOReturnBadArgument; return true; }
+        for (uint32_t k = 0; k < nref; ++k) async_refs[k] = rd.u64();
       }
       uint32_t selector = rd.u32();
       std::vector<uint64_t> scalars = rd.scalars();
@@ -3813,6 +3858,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Connection cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
+      const Value* protocol = cls == "AppleConvergedIPCInterface" ? g_nodes[cn.node].props.get("ACIPCInterfaceProtocol") : nullptr;
+      const bool bt_rom = protocol && protocol->s == "rom" && bluetooth::enabled();
       // So are the display's calls of a swap and a method of IOSurface's that is not here,
       // which the compositor calls four times a frame: seven calls a frame, a hundred and
       // fifty megabytes of log an hour at 120 frames a second.
@@ -3873,6 +3920,38 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
+        }
+      } else if (cls == "AppleBluetoothModule" && bluetooth::enabled() && cn.type == 0 && selector == 5 &&
+                 !async && scalars.empty() && inband.empty() && !scalar_out && !inband_out && !ool_out) {
+        // 24B156 bluetoothd's function-level reset of the PCIe function. There is no
+        // physical function here, and nothing to reset.
+      } else if (bt_rom && cn.type == 0 && selector == 0 && !async && scalars.size() == 1 && !scalars[0] &&
+                 inband.empty() && !scalar_out && !inband_out && !ool_out) {
+        // Open the ROM channel.
+      } else if (bt_rom && cn.type == 0 && selector == 1 && !async && scalars.empty() && inband.empty() &&
+                 !scalar_out && !inband_out && !ool_out) {
+        // Close it.
+      } else if (bt_rom && cn.type == 0 && selector == 4 && async && scalars.size() == 2 && scalar_out == 2 &&
+                 rq.nports && nref >= 3 && scalars[1] && scalars[1] <= (8u << 20) &&
+                 vm::range_in_guest(scalars[0], scalars[1])) {
+        // OSMessageNotification.h: OSNotificationHeader64 and packed IOAsyncCompletionContent.
+        // The download is modeled only: the guest's destination stays as it is, and no chip
+        // image runs here.
+        struct __attribute__((packed)) {
+          uint32_t header[6], size, type;
+          uint64_t refs[8];
+          uint32_t result;
+          uint64_t bytes;
+        } msg{};
+        msg.header[1] = sizeof msg;
+        msg.header[5] = 53;
+        msg.size = 12;
+        msg.type = 150;
+        memcpy(msg.refs, async_refs, sizeof async_refs);
+        msg.bytes = scalars[1];
+        if (ipc::kernel_send(rq.ports[0], 20, reinterpret_cast<const uint8_t*>(&msg), sizeof msg)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
         }
       } else if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);

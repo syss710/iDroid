@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "bluetooth.h"
 #include "proc.h"
 
 #include "battery.h"
@@ -274,9 +275,10 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 18): the --system-env
+// The strings added to a program's environment, into `out` (room for 19): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
-// a changed environment), and the panel's, which every program gets. Returns how many.
+// a changed environment), the panel's, which every program gets, and the Bluetooth
+// transport's, which bluetoothd gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
   const bool traced = only_matches(gpath);
@@ -292,6 +294,14 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  // 24B156 bluetoothd finds its transport in the environment: a controller name and its
+  // two endpoints (--android-bluetooth or --usb-bluetooth). Without one it looks for a
+  // chip on the bus and gives up.
+  if (bluetooth::enabled() && !strcmp(gpath, "/usr/sbin/bluetoothd")) {
+    for (int i = 0; i < n; ++i)
+      if (!strncmp(out[i], "BT_HCI_TRANSPORT=", 17)) return n;
+    out[n++] = "BT_HCI_TRANSPORT=VIRT:VIRT:/dev/idroid-bt";
+  }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
   if (identity::phone() &&
@@ -1407,7 +1417,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   const char* spawn_path = spawn_has_chdir ? gpath : canonical;
-  const char* added[18];
+  const char* added[19];
   const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -1752,7 +1762,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
-  const char* added[18];
+  const char* added[19];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).

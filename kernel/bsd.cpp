@@ -39,6 +39,8 @@
 
 #include "avc.h"
 #include "bsd_aio.h"
+#include "bluetooth.h"
+#include "bluetooth_nexus.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
@@ -820,6 +822,12 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "folder.sock", 0);
+  }
+  // 24B156 bluetoothd's H4 transport: commands in through -bt-in, events out through -bt-out.
+  if (bluetooth::enabled() &&
+      (!strcmp(host_path, "/dev/idroid-bt-in") || !strcmp(host_path, "/dev/idroid-bt-out"))) {
+    if (strcmp(g_exe_path, "/usr/sbin/bluetoothd")) return Sys::fail(d::EACCES_);
+    return host(bluetooth::open_endpoint(host_path, lflags));
   }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
@@ -2324,6 +2332,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
+        bluetooth::closing(fd);
+        bluetooth::audio_nexus.closing(fd);
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
@@ -3102,6 +3112,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
       return Sys::ok(0x400000DF);  // + WORKLOOP
+    }
+    // Skywalk channel and nexus calls (bsd/kern/syscalls.master 503-511): bluetoothd opens a
+    // user pipe for its audio endpoint and maps a ring into it. Only bluetoothd makes them,
+    // and only where a controller was configured.
+    case B___channel_open:
+    case B___channel_get_info:
+    case B___nexus_set_opt:
+    case B___nexus_open:
+    case B___nexus_register:
+    case B___nexus_deregister:
+    case B___nexus_create:
+    case B___nexus_destroy: {
+      if (!bluetooth::enabled() || strcmp(g_exe_path, "/usr/sbin/bluetoothd")) return Sys::fail(d::ENOSYS_);
+      if (n == B___channel_open) return host(bluetooth::audio_nexus.channel(gp<unsigned char>(a[0]), a[1]));
+      if (n == B___channel_get_info) return host(bluetooth::audio_nexus.info(a[0], gp<unsigned char>(a[1]), a[2]));
+      if (n == B___nexus_set_opt) return host(bluetooth::audio_nexus.bind(a[0], a[1], gp<unsigned char>(a[2]), a[3]));
+      if (n == B___nexus_open) return host(bluetooth::audio_nexus.open(gp<void>(a[0]), a[1]));
+      const bool create = n == B___nexus_register || n == B___nexus_create;
+      if (create && !a[3]) return Sys::fail(d::EFAULT_);
+      return host(bluetooth::audio_nexus.change(a[0], n == B___nexus_register || n == B___nexus_deregister,
+                                               gp<void>(a[1]), a[2], create ? gp<void>(a[3]) : nullptr,
+                                               create ? a[4] : 0));
     }
     case B_kqueue: return kevent::kqueue_create();
     case B_guarded_kqueue_np: return kevent::kqueue_create();  // (guard*, guardflags)

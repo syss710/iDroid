@@ -27,6 +27,7 @@
 #include "threads.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::ipc {
 namespace {
 
@@ -874,8 +875,31 @@ void destroy_msg(Msg* m) {
   shm::free(m);
 }
 
+// 24B156: CoreBluetooth's messages to bluetoothd carry kCBMsgId in the first entry of an
+// XPC dictionary, as an integer or as a string. Log the id alone, never a message's data.
+void trace_bluetooth(const Msg* m, bool received) {
+  if (strcmp(g_exe_path, "/usr/sbin/bluetoothd") || m->body_len < 44 || !m->body) return;
+  const uint8_t* b = m->body;
+  if (memcmp(b, "CPX@", 4) || memcmp(b + 20, "kCBMsgId", 9)) return;
+  uint32_t type, value;
+  memcpy(&type, b + 32, 4);
+  memcpy(&value, b + 36, 4);
+  const char* direction = received ? "request" : "event";
+  if (type == 0x3000 || type == 0x4000) {
+    logf("bt-xpc %s pid=%d id=%u", direction, m->sender_pid, value);
+  } else if (type == 0x9000 && value >= 9 && value <= 128 && value <= m->body_len - 40 &&
+             !memcmp(b + 40, "kCBMsgId", 8) && !b[39 + value]) {
+    for (uint32_t i = 40; i < 39 + value; ++i) {
+      uint8_t c = b[i];
+      if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_') return;
+    }
+    logf("bt-xpc %s pid=%d %s", direction, m->sender_pid, reinterpret_cast<const char*>(b + 40));
+  }
+}
+
 void enqueue(uint32_t id, Msg* m) {
   Port& p = g->ports[id];
+  if (log_on(Log::kBluetooth)) trace_bluetooth(m, false);
   if (!p.alive) {
     destroy_msg(m);
     return;
@@ -1436,6 +1460,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
+  if (log_on(Log::kBluetooth)) trace_bluetooth(m, true);
   uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
   uint32_t h[6] = {bits, meta.size, meta.reply_name, meta.local_name, 0, m->id};

@@ -144,6 +144,8 @@ spawn() {
 OBJ="$(mktemp -d)"
 trap 'rm -rf "$OBJ"' EXIT
 if [ -x "$CXX" ]; then
+  # The ACL reassembler is checked by static_asserts: compiling the test runs them.
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -fsyntax-only tests/host/bluetooth_acl_test.cpp
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
