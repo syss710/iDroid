@@ -24,6 +24,8 @@ EOF
 SERIAL="${ANDROID_SERIAL:-}"
 IPA=""
 APP_GROUP=""
+# The app's application id (scripts/build-apk.sh; IDROID_APP_ID builds another id).
+PKG="${IDROID_APP_ID:-dev.idroid.panel.fork}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -149,16 +151,16 @@ run_remote() {
   if [ "$mode" = su ]; then
     COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "su -c \"eval \\\"\\\$(echo $b64 | base64 -d)\\\"\""
   else
-    COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as dev.idroid.panel sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
+    COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as $PKG sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
   fi
 }
 
 if adb -s "$SERIAL" shell "su -c true" >/dev/null 2>&1; then
-  run_remote su /data/data/dev.idroid.panel/files
-elif adb -s "$SERIAL" shell "run-as dev.idroid.panel true" >/dev/null 2>&1; then
+  run_remote su "/data/data/$PKG/files"
+elif adb -s "$SERIAL" shell "run-as $PKG true" >/dev/null 2>&1; then
   run_remote run-as files
 else
-  echo "error: neither root (su) nor debuggable app (run-as dev.idroid.panel) is available on $SERIAL" >&2
+  echo "error: neither root (su) nor debuggable app (run-as $PKG) is available on $SERIAL" >&2
   exit 1
 fi
 

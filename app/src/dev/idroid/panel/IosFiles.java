@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class IosFiles extends DocumentsProvider {
     private static final String TAG = "iDroid";
-    static final String AUTHORITY = "dev.idroid.panel.files";
+    static final String AUTHORITY = AppId.PACKAGE + ".files";
 
     private static final String FILES = "files", MOBILE = "mobile";
     // Root ids: DEVICE.KIND, as "phone.files"; document ids: ROOT:PATH, as "phone.files:Notes/a.txt".
