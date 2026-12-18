@@ -21,6 +21,26 @@ import java.nio.file.Path;
  * the GPU's host (Gpu), started before them where the device has a GPU for it.
  */
 final class Kernel {
+    // The Android encoder the guest's VideoToolbox compresses through (app/hw_avc.cpp). It
+    // owns a listener in this process; the kernel reaches it through IDROID_AVC.
+    private static native boolean startAvc(String endpoint);
+    private static String avcEndpoint;
+
+    // Called from the boot path, before the kernel's process starts.
+    private static void configureAvc(ProcessBuilder child) {
+        try {
+            if (avcEndpoint == null) {
+                System.loadLibrary("idroidavc");
+                String name = "idroid-avc-" + java.util.UUID.randomUUID();
+                if (!startAvc(name)) return;
+                avcEndpoint = name;
+            }
+            child.environment().put("IDROID_AVC", avcEndpoint);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "Android encoder unavailable", e);
+        }
+    }
+
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
@@ -289,6 +309,7 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"));
             if (cmd.contains("--android-bluetooth")) BluetoothLink.configure(c, builder);
+            if (device == Device.PHONE) configureAvc(builder);
             process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();

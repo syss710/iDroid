@@ -115,8 +115,15 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 sh scripts/build-bluetooth-sbc.sh "$O" "$CC"
 "$CC" -O2 -Wall -Wextra -shared -fPIC -Wl,-z,max-page-size=16384 \
   -o "$O/lib/arm64-v8a/libidroidvoice.so" app/jni/usb_voice.c
+# The Android encoder iOS's VideoToolbox compresses through (Kernel.startAvc, app/hw_avc.cpp):
+# the guest's screen and CarPlay's secondary display are both media codec surfaces.
+"${CC}++" -std=c++17 -O3 -Wall -Wextra -shared -fPIC -static-libstdc++ \
+  -Wl,-z,max-page-size=16384 \
+  -o "$O/lib/arm64-v8a/libidroidavc.so" app/jni/avc_service.cpp app/hw_avc.cpp \
+  -landroid -lmediandk -llog
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so \
-  lib/arm64-v8a/libidroidrelay.so lib/arm64-v8a/libidroidvoice.so)
+  lib/arm64-v8a/libidroidrelay.so lib/arm64-v8a/libidroidvoice.so \
+  lib/arm64-v8a/libidroidavc.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
