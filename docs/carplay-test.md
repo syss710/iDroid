@@ -198,9 +198,29 @@ adb shell dumpsys bluetooth_manager | grep -i '^  Name'
 
 **改不了的那一半**：`scan-enable=2` 无法跟随。`BluetoothAdapter.setScanMode` 在 API 33 已是 SystemApi，API 37 里连符号都没了（只剩 `getScanMode()`），所以面板只能读到自己停在 `21`（`SCAN_MODE_CONNECTABLE`，可连接但不可被发现）。车机第一次配对时，仍需在系统蓝牙设置里把本机临时设为可被发现；配对之后车机按已知地址连接，不再需要可发现。
 
-### 这一步之后还差什么
+### 真机对照：iAP2 全通，卡在 Wi-Fi 加入
 
-车机→手机的 iAP2 通道现在是通的（监听已起、SDP 有记录），但**还没有用第二台设备实测过**。真正要看的下一件事是车机连上后 iAP2 里的 Wi-Fi 凭证交换，也就是 `0x4300/0x4301`（新协议）或 `0x5702/0x5703`（旧协议）。再往后是 FairPlay——和「投屏到 Mac」是同一堵墙，见第 7 节。
+用一台跑 DiPlay 的真我 GT7 Pro 当车机、一台真 iPhone 13 当对照，同一份日志里两边依次是：
+
+| 环节 | 真 iPhone 13 | 客体（24B156） |
+| --- | --- | --- |
+| `0x1d00` → `0x1d01` | 接受 | 接受（`0x1d02 IdentificationAccepted`） |
+| MFi 认证 | 成功 | **成功**（`0xaa05 AuthenticationSucceeded`） |
+| 车机发的 `0x4301` | 200 字节 / 5 参数 | **逐字节相同**（同 SSID、密码、`fe80::` 地址、7000 端口） |
+| 之后 | **1.4 秒**连上 TCP，`sessionActive=true` | 30 秒 `tcpAccepted=0`，车机拆会话 |
+
+所以**认证不是卡点**，车机对两边的行为完全一致。客体的 Wi-Fi 侧其实也走了很远：`private/var/preferences/SystemConfiguration/com.apple.wifi.plist` 里能查到它把热点登记成了 CarPlay 网络——
+
+```
+CARPLAY_NETWORK = True      CARPLAY_UUID = ...      AP_MODE = 2
+IsCarplayNetwork = True     PRIVATE_MAC_ADDRESS_TYPE = 3
+```
+
+但真正「加入这个网络」的两个 ioctl 一次都没到过 Wi-Fi 桥：`SIOCSA80211` 的 `type 1`（暂存 SSID）与 `type 20`（ASSOCIATE）计数都是 0。日志里出现的是另一批我们不认识、只回 `ok` 什么都不做的类型：`25`、`47`、`365`、`382`、`383`（4104 字节，载荷以 `<?xml` 开头）、`470`–`485`、`571/572`、`582`。连 `SCAN_REQ`（`type 10`）与 `SCAN_RESULT`（`type 11`）也是 0 次——iOS 26 压根不用我们实现的那套接口。
+
+结论：`kernel/wifi.cpp` 那段对 iOS 26 事实上是个**桩**——客体能上网是因为面板直接把宿主 en0 的关联状态报给它，不需要真的扫描或加入。要让它加入车机热点，得先把这批未知类型的语义还原出来，属于重新对齐一整套驱动契约，不是一个补丁的事。
+
+顺带两条踩坑记录：`io.github.hypercar` 在本机也监听同一个 iAP2 UUID（`00000000-deca-fade-deca-deafdecacafe`），SDP 解析会随机选中它的记录，表现为车机连上后被对方 1 毫秒断掉；测试期间须 `am force-stop io.github.hypercar`。另外 `BluetoothAdapter.setScanMode` 已移除，见上一节。
 
 ## 9. 屏幕镜像为什么一直转圈
 
