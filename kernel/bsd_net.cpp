@@ -913,6 +913,10 @@ uint32_t guest_ifindex_to_host(uint32_t gif) {
 
 uint32_t host_ifindex_to_guest(uint32_t hif) {
   if (hif == 0 || hif == 1) return hif;
+  // The accessory's own interface answers as en0 while a session holds it: it is the Wi-Fi the
+  // guest is on, and the host's number for it means nothing inside the guest.
+  const uint32_t accessory = trap::g_accessory_host_index.load(std::memory_order_acquire);
+  if (accessory > 1 && hif == accessory) return kInterfaceIndex;
   const uint32_t h_en0 = default_host_ifindex();
   if (h_en0 > 1) {
     if (hif == h_en0) return kInterfaceIndex;

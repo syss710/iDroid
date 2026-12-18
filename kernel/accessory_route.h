@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 
 #include "path.h"
 #include "log.h"
@@ -32,6 +33,12 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
+
+// While a socket is scoped to the accessory's network, that interface is the guest's en0: it is
+// the only Wi-Fi the guest knows, and its own index belongs to the host. iOS resolves the local
+// address of a connection back to an interface and fails the session when the index is one it
+// does not have, so the accessory's host index is answered as en0's.
+inline std::atomic<uint32_t> g_accessory_host_index{0};
 
 // A socket the app scoped to the accessory's network is the CarPlay conversation itself. What
 // the guest says on it is the only place its side of that conversation appears: the daemons
@@ -182,6 +189,7 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
     g_accessory_fd[fd] = true;
     g_accessory_sent[fd] = 0;
   }
+  if (bound) g_accessory_host_index.store(index, std::memory_order_release);
   ILOG(kMissing, "accessory route: %s fd %d port %u -> index %u %s", ::idroid::g_exe_path, fd,
        ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port), index,
        bound ? "scoped" : "setsockopt failed");
