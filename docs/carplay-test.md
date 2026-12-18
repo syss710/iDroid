@@ -43,7 +43,17 @@ adb install -r build/apk/idroid.apk
 adb shell run-as dev.idroid.panel.fork cat files/root/System/Library/Caches/idroid/cache-patches.version
 adb shell run-as dev.idroid.panel.fork cat files/root/private/var/db/com.apple.xpc.launchd/disabled.plist | strings | grep car
 ```
-第一条应是 `phone-11`（本版带入适配器补丁），第二条应该**没有**输出（两个 CarPlay 标签已从禁用表移除）。
+第一条应是 `phone-11`（本版带入适配器补丁）。第二条用**精确标签**查，应为 `0`：
+
+```sh
+R=files/root
+adb shell run-as dev.idroid.panel.fork cat $R/private/var/db/com.apple.xpc.launchd/disabled.plist \
+  | strings | grep -c com.apple.caraccessoryd
+adb shell run-as dev.idroid.panel.fork cat $R/System/Library/xpc/launchd.plist \
+  | strings | grep -c com.apple.carkitd
+```
+
+第二条应大于 `0`（守护进程在，按需启动）。别用 `grep car` 粗查：`disabled.plist` 里本来就有 `com.apple.nand.aspcarry`、`com.apple.usbsmartcardreaderd`；也别用 `grep 'a\|b'`，Android 的 busybox grep 按基本正则解释，`\|` 不成立。
 
 ## 2. 起蓝牙
 
