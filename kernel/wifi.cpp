@@ -572,6 +572,37 @@ bool channel_matches_scan_locked(uint32_t ch) {
   return false;
 }
 
+// The payloads of the ioctl types this bridge has not implemented yet. One of them carries
+// an XML document and the rest carry structs nobody has documented, so the bytes themselves
+// are the only description of what iOS 26 asks its driver for: keep them whole instead of
+// the 32-byte head, bounded per type so a polling loop cannot flood the log.
+constexpr uint32_t kDumpOccurrences = 2;
+constexpr size_t kDumpBytes = 2048;
+uint32_t g_dump_seen[2][1024];
+
+void dump_a80211_payload(char dir, const A80211Req& req) {
+  const uint32_t type = req.req_type;
+  if (type < 1024) {
+    if (++g_dump_seen[dir == 'S' ? 1 : 0][type] > kDumpOccurrences) return;
+  }
+  if (!req.req_data || !req.req_len) return;
+  if (!vm::range_in_guest(req.req_data, req.req_len)) return;
+  const uint8_t* p = gp<uint8_t>(req.req_data);
+  const size_t len = std::min<size_t>(req.req_len, kDumpBytes);
+  static const char digits[] = "0123456789abcdef";
+  for (size_t off = 0; off < len; off += 48) {
+    char line[2 * 48 + 1] = {};
+    unsigned k = 0;
+    for (size_t i = off; i < len && i < off + 48; ++i) {
+      line[k++] = digits[p[i] >> 4];
+      line[k++] = digits[p[i] & 15];
+    }
+    line[k] = 0;
+    ILOG(kMissing, "SIOC%cA80211 type=%u len=%u off=%u data=%s", dir, type, req.req_len,
+         static_cast<unsigned>(off), line);
+  }
+}
+
 Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
   Report r{};
   current(&r);
@@ -795,6 +826,7 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     }
     default:
       ILOG(kMissing, "SIOCGA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
+      dump_a80211_payload('G', req);
       return Sys::fail(d::EOPNOTSUPP_);
   }
 }
@@ -940,20 +972,8 @@ Sys handle_set_a80211(const A80211Req& req) {
         stage_psk(gp<uint8_t>(req.req_data), req.req_len);
       // Unknown types are where a join can hide: keep the head of the payload, which is
       // enough to recognise an SSID or a passphrase.
-      {
-        char head[97] = {};
-        unsigned shown = 0;
-        if (req.req_data && vm::range_in_guest(req.req_data, req.req_len)) {
-          const uint8_t* p = gp<uint8_t>(req.req_data);
-          for (unsigned i = 0; i < req.req_len && i < 32; ++i) {
-            static const char digits[] = "0123456789abcdef";
-            head[shown++] = digits[p[i] >> 4];
-            head[shown++] = digits[p[i] & 15];
-          }
-        }
-        ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u data=%s", req.req_type, req.req_val, req.req_len,
-             head);
-      }
+      ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
+      dump_a80211_payload('S', req);
       return Sys::ok();
   }
 }
