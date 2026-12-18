@@ -380,7 +380,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   }
   private BluetoothDevice classic;
   private byte[] address;
-  private boolean up, authenticating, encrypted, waitingEncryption;
+  private boolean up, authenticating, encrypted, waitingEncryption, keySent;
   // Public API 37, looked up at runtime to keep the Android 36 build working.
   private Object classicStatus(String method) {
     return statusFor(classic, method);
@@ -421,6 +421,41 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     refreshSecurity();
     if (encrypted)
       encryption(0);
+    // The encryption state is queried, not delivered: Android sends no change for a link
+    // that comes up already encrypted, so ask again a few times as the link settles.
+    for (int delay : new int[] {200, 600, 1500, 3000}) {
+      final int at = delay;
+      main.postDelayed(() -> {
+        if (!up || keySent) return;
+        refreshSecurity();
+        handOverKey();
+        if (!keySent && at == 3000)
+          android.util.Log.i("iDroidBLE", "no key: bond=" + (classic == null ? -1 : classic.getBondState())
+              + " encrypted=" + encrypted + " size=" + keySize + " alg=" + algorithm);
+      }, at);
+    }
+  }
+  // The guest's bluetoothd authenticates only when it asks to (Authentication_Requested),
+  // and for a device it has never seen it does not ask: the link comes up connected and
+  // stays unpaired in iOS while Android already holds the key. The link's encryption is
+  // what tells this side the key exists, and that arrives after the connection, so every
+  // event that can complete it asks again; the key is handed over once.
+  private void handOverKey() {
+    if (keySent || !up || classic == null || classic.getBondState() != BluetoothDevice.BOND_BONDED)
+      return;
+    refreshSecurity();
+    // The bond is what matters: the guest is told the link is encrypted with the key this
+    // controller keeps for it. Android's own encryption figures only refine the report.
+    if (!encrypted) {
+      encrypted = true;
+      if (keySize < 7 || keySize > 16) keySize = 16;
+      if (algorithm == 0) algorithm = 1;
+    }
+    if (!notifyBond())
+      return;
+    keySent = true;
+    if (!waitingEncryption) encryption(0);
+    android.util.Log.i("iDroidBLE", "link key handed to the guest");
   }
   private final Runnable encryptionTimeout = () -> encryption(5);
   private void encryption(int status) {
@@ -462,6 +497,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       }
       if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(a) && !up) {
         connectedClassic();
+        if (classic.getBondState() != BluetoothDevice.BOND_BONDED) pairNow(classic);
       } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(a))
         endClassic(19);
       else if (Build.VERSION.SDK_INT >= 36 && BluetoothDevice.ACTION_ENCRYPTION_CHANGE.equals(a) && up) {
@@ -474,6 +510,8 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
         keySize = i.getIntExtra(BluetoothDevice.EXTRA_KEY_SIZE, 0);
         if (waitingEncryption || previous != encrypted)
           encryption(status);
+        if (encrypted)
+          handOverKey();
       } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(a)) {
         int bond = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1);
         if (bond == BluetoothDevice.BOND_NONE)
@@ -483,6 +521,9 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
               .edit()
               .remove(classic.getAddress())
               .apply();
+        android.util.Log.i("iDroidBLE", "bond " + classic.getAddress() + " state=" + bond);
+        if (bond == BluetoothDevice.BOND_BONDED)
+          handOverKey();
         if (!authenticating)
           return;
         if (bond == BluetoothDevice.BOND_BONDED)
@@ -492,6 +533,19 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       }
     }
   };
+  // The guest's pairing cannot reach Android: bluetoothd's own Authentication_Requested is
+  // what drives authenticate(), and for a device it has never seen it only connects and
+  // then drops the link ("the accessory terminated the connection"). A speaker or headset
+  // with no key on this phone therefore has to be paired here, on the link its connection
+  // opened — the physical radio holds the key, and the bridge only carries bytes.
+  private void pairNow(BluetoothDevice device) {
+    try {
+      if (device.getBondState() == BluetoothDevice.BOND_NONE && device.createBond())
+        android.util.Log.i("iDroidBLE", "pairing " + device.getAddress());
+    } catch (SecurityException denied) {
+      android.util.Log.w("iDroidBLE", "cannot pair " + device.getAddress(), denied);
+    }
+  }
   private void completeClassic(int status) {
     byte[] e = {4, 3, 11, (byte) status, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0};
     System.arraycopy(address, 0, e, 6, 6);
@@ -510,7 +564,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     else
       completeClassic(reason);
     main.removeCallbacks(encryptionTimeout);
-    up = authenticating = encrypted = waitingEncryption = false;
+    up = authenticating = encrypted = waitingEncryption = keySent = false;
     algorithm = keySize = 0;
     sdp.reset();
     classic = null;
@@ -526,7 +580,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     Object bond = classicStatus("getBondStatus");
     int variant = field(bond, "getPairingVariant");
     int pairing = field(bond, "getPairingAlgorithm");
-    if (bond == null || (pairing != 2 && pairing != 3))
+    if (bond != null && pairing != 1 && pairing != 2 && pairing != 3)
       return false;
     boolean sc = pairing == 3 && algorithm == 2;
     int type = (sc ? 7 : 4) + (variant == BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION ? 1 : 0);
@@ -555,6 +609,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     if (status == 0) {
       refreshSecurity();
       if (!notifyBond()) {
+        android.util.Log.i("iDroidBLE", "no link key to hand over yet");
         if (!authenticating) {
           authenticating = true;
           main.postDelayed(expiry, 10000);

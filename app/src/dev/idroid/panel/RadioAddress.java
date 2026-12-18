@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.text.InputType;
+import android.widget.EditText;
+import android.widget.Toast;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -61,6 +66,59 @@ final class RadioAddress {
       temp.delete();
     }
     return true;
+  }
+
+  /** The address as one row's detail: what the guest will present, or that it is unset. */
+  static String summary(File home) {
+    String address = read(home);
+    return address == null ? null : format(address);
+  }
+
+  static String format(String digits) {
+    StringBuilder out = new StringBuilder(17);
+    for (int i = 0; i < digits.length(); i += 2) {
+      if (i > 0) out.append(':');
+      out.append(digits, i, i + 2);
+    }
+    return out.toString();
+  }
+
+  /** Asks for the address; {@code refresh} runs after it is saved or cleared. */
+  static void show(Activity activity, Runnable refresh) {
+    File home = Kernel.home(activity);
+    EditText input = new EditText(activity);
+    input.setSingleLine();
+    input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+    input.setHint("AA:BB:CC:DD:EE:FF");
+    String old = read(home);
+    if (old != null) input.setText(format(old));
+    AlertDialog.Builder builder = new AlertDialog.Builder(activity)
+        .setTitle(R.string.bluetooth_address)
+        .setMessage(R.string.bluetooth_address_detail)
+        .setView(input)
+        .setNegativeButton(android.R.string.cancel, null)
+        .setPositiveButton(R.string.save, null);
+    if (old != null) builder.setNeutralButton(R.string.clear, null);
+    AlertDialog dialog = builder.show();
+    android.view.View.OnClickListener update = button -> {
+      boolean clear = button == dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+      if (!clear && normalize(input.getText().toString()) == null) {
+        input.setError(activity.getString(R.string.bluetooth_address_invalid));
+        return;
+      }
+      try {
+        write(home, clear ? null : input.getText().toString());
+      } catch (IOException failure) {
+        input.setError(activity.getString(R.string.bluetooth_address_failed));
+        return;
+      }
+      dialog.dismiss();
+      refresh.run();
+      Toast.makeText(activity, R.string.bluetooth_address_restart, Toast.LENGTH_SHORT).show();
+    };
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(update);
+    if (dialog.getButton(AlertDialog.BUTTON_NEUTRAL) != null)
+      dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(update);
   }
 
   private RadioAddress() {}

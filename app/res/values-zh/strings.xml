@@ -146,6 +146,15 @@
     <string name="folder_selected">当前共享：%1$s。停止共享后，已下载的副本仍会保留在 iOS 中。</string>
     <string name="folder_choose">选择目录</string>
     <string name="folder_stop">停止共享</string>
+    <string name="bluetooth_address">蓝牙地址</string>
+    <string name="bluetooth_address_detail">iOS 作为自身蓝牙电台对外使用的地址。填写本机地址后，在安卓上配对过的设备在 iOS 里就是同一台设备。重启 iDroid 后生效。</string>
+    <string name="bluetooth_address_none">未设置：使用控制器内置地址</string>
+    <string name="bluetooth_address_value">%1$s</string>
+    <string name="bluetooth_address_invalid">请输入有效的蓝牙地址</string>
+    <string name="bluetooth_address_failed">无法保存该地址</string>
+    <string name="bluetooth_address_restart">重启 iDroid 后生效</string>
+    <string name="save">保存</string>
+    <string name="clear">清除</string>
     <string name="folder_ready">已授权。请在 iOS 的 iDroid 助手中连接安卓目录。</string>
     <string name="folder_failed">无法保留目录读取权限</string>
     <string name="share_detail">管理 iOS 助手，用于分享安装 IPA、TIPA 和传递剪贴板文字</string>

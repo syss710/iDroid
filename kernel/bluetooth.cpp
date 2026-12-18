@@ -502,6 +502,8 @@ void* controller(void* arg) {
             role = 0;
             memcpy(command + 1, params, 6);
             memcpy(classic_peer, params, 6);
+            ILOG(kBluetooth, "bt-radio BR connect %02x:%02x:%02x:%02x:%02x:%02x", params[0], params[1],
+                 params[2], params[3], params[4], params[5]);
             classic_link = connecting = transfer(radio, command, sizeof command, true);
             if (!connecting) status[3] = 3;
           }
