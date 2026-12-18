@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 
+#include "accessory_route.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -2505,6 +2506,12 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
 
 Sys connect_socket(int fd, Address& dst) {
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
+    kevent::socket_ready(fd);
+    return Sys::fail(d::err(ENETUNREACH));
+  }
+  // An accessory the user confirmed on a Wi-Fi link of its own: the app binds this socket
+  // to that link before the connect leaves, or the endpoint stays refused.
+  if (!accessory_route(fd, dst.storage)) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }

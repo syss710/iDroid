@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+// A wireless accessory (a CarPlay head unit's AirPlay receiver) sits on a Wi-Fi link Android
+// keeps separate from the phone's default network. The guest must reach it, but only through
+// a socket bound to that link: on the default route the connect would leave on the phone's
+// ordinary network, or fail where that network does not carry the accessory.
+//
+// AccessoryRoute.java publishes one exact TCP endpoint to <app home>/accessory-route and
+// serves the abstract name recorded there. Before the guest connects, hand it the guest's
+// socket over SCM_RIGHTS; it answers once Network.bindSocket has put the socket on the
+// accessory's network. A published endpoint that cannot be handed over is refused rather
+// than left to the default route, so no guest traffic to the accessory can leak out on the
+// phone's network, and a withdrawn endpoint stays closed until the session is set up again.
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "path.h"
+
+namespace idroid::trap {
+
+// IDR1: magic, address length, the address padded to 16, the port, the host interface index
+// in network order (0: withdrawn), then the abstract socket's name.
+inline constexpr size_t kRouteRecord = 63;
+inline constexpr size_t kRouteName = 36;
+inline constexpr int kRouteAnswerMs = 1000;
+
+inline bool route_own_address(const sockaddr_storage& s) {
+  if (s.ss_family == AF_INET) {
+    const auto& v4 = reinterpret_cast<const sockaddr_in&>(s);
+    return (ntohl(v4.sin_addr.s_addr) >> 24) == 127;
+  }
+  const auto& v6 = reinterpret_cast<const sockaddr_in6&>(s);
+  return IN6_IS_ADDR_LOOPBACK(&v6.sin6_addr);
+}
+
+// Returns false when this is the accessory's endpoint and the socket could not be scoped to
+// its network: the caller fails the connect with ENETUNREACH. True lets it proceed.
+inline bool accessory_route(int fd, sockaddr_storage& destination) {
+  const auto family = destination.ss_family;
+  if (family != AF_INET && family != AF_INET6) return true;
+  if (route_own_address(destination)) return true;
+
+  char file[path::kMax + 32];
+  if (snprintf(file, sizeof file, "%s/../accessory-route", path::root()) >=
+      static_cast<int>(sizeof file))
+    return true;
+  int published = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (published < 0) return true;  // no accessory: the ordinary route stands
+  unsigned char record[kRouteRecord];
+  const ssize_t n = read(published, record, sizeof record);
+  close(published);
+  if (n != static_cast<ssize_t>(kRouteRecord) || memcmp(record, "IDR1", 4)) return true;
+
+  auto& v4 = reinterpret_cast<sockaddr_in&>(destination);
+  auto& v6 = reinterpret_cast<sockaddr_in6&>(destination);
+  const size_t bytes = family == AF_INET ? 4 : 16;
+  const void* address = family == AF_INET ? static_cast<const void*>(&v4.sin_addr) : &v6.sin6_addr;
+  const void* port = family == AF_INET ? static_cast<const void*>(&v4.sin_port) : &v6.sin6_port;
+  if (record[4] != bytes || memcmp(record + 5, address, bytes) || memcmp(record + 21, port, 2))
+    return true;  // another endpoint: not the one the user confirmed
+
+  int type = 0;
+  socklen_t type_len = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len)) return false;
+  if (type != SOCK_STREAM) return true;  // the app publishes one TCP service
+
+  uint32_t index;
+  memcpy(&index, record + 23, sizeof index);
+  index = ntohl(index);
+  if (!index) return false;  // withdrawn: the session ended and nothing may reach it
+
+  sockaddr_un name{};
+  name.sun_family = AF_UNIX;
+  memcpy(name.sun_path + 1, record + 27, kRouteName);
+  int control = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (control < 0) return false;
+  bool scoped = false;
+  if (!connect(control, reinterpret_cast<sockaddr*>(&name),
+               offsetof(sockaddr_un, sun_path) + 1 + kRouteName)) {
+    // Only this app may be handed a guest socket. It is the same UID as the guest.
+    ucred peer{};
+    socklen_t peer_len = sizeof peer;
+    scoped = !getsockopt(control, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) && peer.uid == getuid();
+    if (scoped) {
+      alignas(cmsghdr) char control_data[CMSG_SPACE(sizeof(int))] {};
+      iovec iov{record, kRouteRecord};
+      msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = control_data;
+      msg.msg_controllen = sizeof control_data;
+      if (auto* c = CMSG_FIRSTHDR(&msg)) {
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &fd, sizeof fd);
+      }
+      scoped = sendmsg(control, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(kRouteRecord);
+    }
+    // Without the acknowledgement the socket is still on the default network.
+    if (scoped) {
+      pollfd wait{control, POLLIN, 0};
+      unsigned char answer = 0;
+      scoped = poll(&wait, 1, kRouteAnswerMs) > 0 && recv(control, &answer, 1, 0) == 1 && answer == 1;
+    }
+  }
+  close(control);
+  if (!scoped) return false;
+
+  // A guest may have scoped this socket to en0 for the default network earlier; the
+  // accessory's interface has to win, or the connect still leaves on the phone's network.
+  if (family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&v6.sin6_addr)) v6.sin6_scope_id = index;
+  const uint32_t host_index = htonl(index);
+  const int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+  const int unicast = family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF;
+  return !setsockopt(fd, level, unicast, &host_index, sizeof host_index);
+}
+
+}  // namespace idroid::trap
