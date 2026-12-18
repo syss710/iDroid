@@ -18,6 +18,7 @@ namespace idroid::wifi {
 inline constexpr uint32_t kReportMagic = 0x46574449;   // 'IDWF'
 inline constexpr uint32_t kScanMagic = 0x53574449;     // 'IDWS'
 inline constexpr uint32_t kCommandMagic = 0x43574449;  // 'IDWC'
+inline constexpr uint32_t kJoinMagic = 0x4a574449;     // 'IDWJ'
 
 inline constexpr size_t kMaxScanResults = 64;
 inline constexpr size_t kMaxScanIeBytes = 512;
@@ -69,6 +70,9 @@ static_assert(sizeof(ScanEntry) == 564);
 enum CommandOp : uint32_t {
   kCmdNone = 0,
   kCmdScan = 1,
+  // Followed by one Join record with the same seq, which the client must read before the
+  // next command. wifid asked to join a network; Android owns the radio, so the app does it.
+  kCmdJoin = 2,
 };
 
 // Fixed-size server-to-client control command sent over --wifi-socket.
@@ -79,6 +83,32 @@ struct Command {
   uint32_t arg;    // reserved (0)
 };
 static_assert(sizeof(Command) == 16);
+
+// The client's half of kCmdJoin, sent right after the command that announces it: the SSID
+// and, when the network has one, its passphrase. Neither is ever logged.
+inline constexpr size_t kMaxSsidBytes = 32;
+inline constexpr size_t kMaxPskBytes = 64;
+struct Join {
+  uint32_t magic;  // kJoinMagic
+  uint32_t seq;    // the kCmdJoin command's seq
+  uint8_t ssid_len;
+  uint8_t psk_len;  // 0 for an open network
+  uint16_t reserved0;
+  uint8_t ssid[kMaxSsidBytes];
+  uint8_t psk[kMaxPskBytes];
+  uint32_t reserved[3];
+};
+static_assert(sizeof(Join) == 120);
+
+// What wifid asked for: the association it is trying, kept until the client answers.
+// ssid_len 0 means none was asked for since the last answer.
+void stage_ssid(const uint8_t* ssid, size_t len);
+void stage_psk(const uint8_t* psk, size_t len);
+bool staged_association();
+// Queues a kCmdJoin for what was staged and clears it. Returns the seq, or 0 if nothing was.
+uint32_t queue_join();
+// The Join record queued under seq (false once it has been handed out).
+bool join_record(uint32_t seq, Join* out);
 
 inline constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
 

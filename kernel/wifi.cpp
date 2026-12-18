@@ -256,6 +256,21 @@ uint32_t enqueue_command_locked(CommandOp op, uint32_t arg = 0) {
   return seq;
 }
 
+// What wifid is trying to join, kept between the ioctls that carry it (SSID, then the
+// passphrase, then ASSOCIATE). It is a cache of what the guest asked for, never of what
+// Android reports: the client answers by publishing a Report like any other.
+struct StagedAssociation {
+  uint8_t ssid[kMaxSsidBytes]{};
+  uint8_t ssid_len = 0;
+  uint8_t psk[kMaxPskBytes]{};
+  uint8_t psk_len = 0;
+};
+std::mutex g_stage_lock;
+StagedAssociation g_staged;
+// The record a queued kCmdJoin carries, kept until the client takes it.
+Join g_join{};
+uint32_t g_join_seq = 0;
+
 void push_shared_event_locked(uint32_t kev_class, uint32_t kev_subclass, uint32_t code,
                               const void* payload, uint32_t payload_len) {
   uint32_t seq = g_shared->event_seq.load(std::memory_order_relaxed) + 1;
@@ -784,8 +799,38 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
   }
 }
 
+// Is this staged network the one the host is already on? A re-assert of the association iOS
+// already has keeps its synchronous answer; only a different network goes to the app.
+bool same_network(const StagedAssociation& staged, const Report& r) {
+  return r.associated && staged.ssid_len == r.ssid_len &&
+         !memcmp(staged.ssid, r.ssid, staged.ssid_len);
+}
+
+// A passphrase, by shape: printable ASCII of the length WPA2 allows. The firmware's private
+// ioctl number for it differs between releases, so it is recognised here rather than named,
+// and it is never logged.
+bool passphrase_shaped(const uint8_t* p, size_t n) {
+  if (!p || n < 8 || n > 63) return false;
+  for (size_t i = 0; i < n; ++i)
+    if (p[i] < 0x20 || p[i] > 0x7e) return false;
+  return true;
+}
+
 Sys handle_set_a80211(const A80211Req& req) {
   switch (req.req_type) {
+    case 1: {  // SSID: the network wifid is about to join
+      if (!req.req_data || !req.req_len) return Sys::ok();
+      if (req.req_len > kMaxSsidBytes) return Sys::ok();
+      if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
+      stage_ssid(gp<uint8_t>(req.req_data), req.req_len);
+      return Sys::ok();
+    }
+    case 3: {  // CIPHER_KEY: the passphrase itself, when the firmware sends it here
+      if (!req.req_data || !req.req_len || req.req_len > kMaxPskBytes) return Sys::ok();
+      if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
+      stage_psk(gp<uint8_t>(req.req_data), req.req_len);
+      return Sys::ok();
+    }
     case 10:   // SCAN_REQ
     case 86: { // SCAN_REQ_MULTIPLE
       if (!powered()) return Sys::fail(d::ENXIO_);
@@ -845,9 +890,17 @@ Sys handle_set_a80211(const A80211Req& req) {
       // Android owns the radio. Only report() can observe a power change.
       // Echoing the request as POWER_CHANGED makes wifid reassert power in a loop.
       return Sys::ok();
-    case 20: {  // ASSOCIATE: report current host state
+    case 20: {  // ASSOCIATE
       Report r{};
       current(&r);
+      // wifid is joining a network Android has not joined: iOS found the SSID (and its
+      // passphrase) itself and wants it. Android owns the radio, so hand the request to the
+      // app, which joins it and answers with a Report; the association events follow from
+      // report(). Only a network that is not the current one goes this way, so a re-assert
+      // of the association iOS already has keeps its synchronous answer.
+      if (staged_association() && !same_network(g_staged, r)) {
+        if (queue_join()) return Sys::ok();
+      }
       if (g_shared && r.powered && r.associated) {
         uint32_t eff_addr = 0, eff_mask = 0;
         trap::net_en0_ipv4(&eff_addr, &eff_mask);
@@ -875,6 +928,11 @@ Sys handle_set_a80211(const A80211Req& req) {
     case 50:  // COUNTRY_CODE
       return Sys::ok();
     default:
+      // The passphrase arrives under a private ioctl number this firmware names its own way;
+      // keep a payload shaped like one for the ASSOCIATE that follows. Never logged.
+      if (req.req_data && vm::range_in_guest(req.req_data, req.req_len) &&
+          passphrase_shaped(gp<uint8_t>(req.req_data), req.req_len))
+        stage_psk(gp<uint8_t>(req.req_data), req.req_len);
       ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
       return Sys::ok();
   }
@@ -928,6 +986,65 @@ bool next_command(uint32_t after_seq, Command* out, uint32_t* new_cursor) {
   }
   *out = slot;
   *new_cursor = next;
+  return true;
+}
+
+void stage_ssid(const uint8_t* ssid, size_t len) {
+  if (!ssid || !len) return;
+  std::lock_guard<std::mutex> lock(g_stage_lock);
+  len = std::min(len, kMaxSsidBytes);
+  memcpy(g_staged.ssid, ssid, len);
+  g_staged.ssid_len = static_cast<uint8_t>(len);
+  // A new network gets a new passphrase or none: do not carry the previous one over.
+  g_staged.psk_len = 0;
+}
+
+void stage_psk(const uint8_t* psk, size_t len) {
+  std::lock_guard<std::mutex> lock(g_stage_lock);
+  len = std::min(len, kMaxPskBytes);
+  if (len) memcpy(g_staged.psk, psk, len);
+  g_staged.psk_len = static_cast<uint8_t>(len);
+}
+
+bool staged_association() {
+  std::lock_guard<std::mutex> lock(g_stage_lock);
+  return g_staged.ssid_len != 0;
+}
+
+uint32_t queue_join() {
+  Join record{};
+  uint32_t seq = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_stage_lock);
+    if (!g_staged.ssid_len) return 0;
+    record.magic = kJoinMagic;
+    record.ssid_len = g_staged.ssid_len;
+    record.psk_len = g_staged.psk_len;
+    memcpy(record.ssid, g_staged.ssid, g_staged.ssid_len);
+    memcpy(record.psk, g_staged.psk, g_staged.psk_len);
+    g_staged.ssid_len = 0;
+    g_staged.psk_len = 0;
+  }
+  if (!g_shared) return 0;
+  {
+    shm::Hold hold(g_shared->lock);
+    seq = enqueue_command_locked(kCmdJoin);
+  }
+  record.seq = seq;
+  {
+    std::lock_guard<std::mutex> lock(g_stage_lock);
+    g_join = record;
+    g_join_seq = seq;
+  }
+  shm::futex_wake_all(&g_shared->cmd_wake_gen);
+  return seq;
+}
+
+bool join_record(uint32_t seq, Join* out) {
+  if (!seq || !out) return false;
+  std::lock_guard<std::mutex> lock(g_stage_lock);
+  if (g_join_seq != seq) return false;
+  *out = g_join;
   return true;
 }
 

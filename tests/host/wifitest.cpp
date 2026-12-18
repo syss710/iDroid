@@ -261,7 +261,8 @@ bool send_framed_scans(int fd, uint32_t seq, const std::vector<wifi::ScanEntry>&
   return true;
 }
 
-bool recv_command(int fd, wifi::Command* out, int timeout_ms = 1000) {
+template <typename T>
+bool recv_record(int fd, T* out, int timeout_ms = 1000) {
   uint8_t* p = reinterpret_cast<uint8_t*>(out);
   size_t off = 0;
   while (off < sizeof(*out)) {
@@ -272,6 +273,10 @@ bool recv_command(int fd, wifi::Command* out, int timeout_ms = 1000) {
     off += static_cast<size_t>(n);
   }
   return true;
+}
+
+bool recv_command(int fd, wifi::Command* out, int timeout_ms = 1000) {
+  return recv_record(fd, out, timeout_ms);
 }
 
 void test_socket_and_security() {
@@ -664,6 +669,62 @@ void test_scans_and_commands() {
   close(fd_80211);
 }
 
+// wifid joining a network Android is not on: the SSID and passphrase go to the app, which owns
+// the radio, and the guest is never told the association succeeded before it did. A re-assert
+// of the network the host is already on keeps its synchronous answer.
+void test_join() {
+  int pair[2];
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "join client socketpair");
+  std::thread reader([fd = pair[0]]() {
+    hostlink::serve_wifi_client(fd);
+    close(fd);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  wifi::report(make_report("HomeNet", wifi::kSecWpa2Psk, 5240, htonl(0xc0a80132u)));
+
+  // The association the host already has is answered synchronously, with no join queued.
+  wifi::Command cmd{};
+  check(!a80211_set(1, const_cast<char*>("HomeNet"), 7).err, "SSID set succeeds");
+  check(!a80211_set(20, nullptr, 0).err, "ASSOCIATE of the current network succeeds");
+  check(!recv_command(pair[1], &cmd, 120), "no join for the network the host is on");
+
+  // A different network: the app is asked to join it, and carries the passphrase with it.
+  check(!a80211_set(1, const_cast<char*>("CarUnit"), 7).err, "SSID set for another network");
+  check(!a80211_set(3, const_cast<char*>("hunter2hunter2"), 14).err, "passphrase set succeeds");
+  check(!a80211_set(20, nullptr, 0).err, "ASSOCIATE of another network succeeds");
+  check(recv_command(pair[1], &cmd) && cmd.op == wifi::kCmdJoin && cmd.seq > 0,
+        "app is asked to join the network iOS chose");
+  wifi::Join join{};
+  check(recv_record(pair[1], &join), "join record follows its command");
+  check(join.magic == wifi::kJoinMagic && join.seq == cmd.seq,
+        "join record carries the command's seq");
+  check(join.ssid_len == 7 && !memcmp(join.ssid, "CarUnit", 7), "join record carries the SSID");
+  check(join.psk_len == 14 && !memcmp(join.psk, "hunter2hunter2", 14),
+        "join record carries the passphrase");
+
+  // The same request asks once: the staged association is spent when it is queued.
+  check(!a80211_set(20, nullptr, 0).err, "a second ASSOCIATE succeeds");
+  check(!recv_command(pair[1], &cmd, 120), "the spent association is not queued twice");
+
+  // An open network carries no passphrase, and an old one is not carried over.
+  check(!a80211_set(1, const_cast<char*>("OpenUnit"), 8).err, "SSID set for an open network");
+  check(!a80211_set(20, nullptr, 0).err, "ASSOCIATE of an open network succeeds");
+  check(recv_command(pair[1], &cmd) && cmd.op == wifi::kCmdJoin,
+        "open network is queued as a join");
+  check(recv_record(pair[1], &join) && join.ssid_len == 8 && join.psk_len == 0,
+        "open network's join carries no passphrase");
+
+  // Once Android reports the association, iOS is on the network it asked for.
+  wifi::report(make_report("OpenUnit", wifi::kSecOpen, 2412, htonl(0xc0a80164u)));
+  check(!a80211_set(1, const_cast<char*>("OpenUnit"), 8).err, "SSID set after the join");
+  check(!a80211_set(20, nullptr, 0).err, "ASSOCIATE of the joined network succeeds");
+  check(!recv_command(pair[1], &cmd, 120), "no join for the network the host just joined");
+
+  close(pair[1]);
+  reader.join();
+}
+
 }  // namespace
 
 int main() {
@@ -675,6 +736,7 @@ int main() {
   test_socket_and_security();
   test_events_and_handover();
   test_scans_and_commands();
+  test_join();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

@@ -20,6 +20,8 @@ import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 
 import java.io.EOFException;
 import java.io.File;
@@ -52,6 +54,10 @@ final class WifiLink {
     private static final int CMD_MAGIC = 0x43574449;   // 'IDWC'
 
     private static final int CMD_SCAN = 1;
+    // Followed by one join record: wifid is joining a network Android is not on.
+    private static final int CMD_JOIN = 2;
+    private static final int JOIN_MAGIC = 0x4a574449;   // 'IDWJ'
+    private static final int JOIN_BYTES = 120;
 
     private static final int MAX_SCAN_RESULTS = 64;
     private static final int MAX_SCAN_IE_BYTES = 512;
@@ -61,12 +67,12 @@ final class WifiLink {
     private static final byte[] FALLBACK_SSID = "Android Wi-Fi".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FALLBACK_BSSID = {0x02, (byte) 0xd2, 0x7a, 0x00, 0x00, 0x02};
 
-    private static final byte SEC_UNKNOWN = 0;
-    private static final byte SEC_OPEN = 1;
-    private static final byte SEC_WEP = 2;
-    private static final byte SEC_WPA2_PSK = 3;
-    private static final byte SEC_WPA3_SAE = 4;
-    private static final byte SEC_EAP = 5;
+    static final byte SEC_UNKNOWN = 0;
+    static final byte SEC_OPEN = 1;
+    static final byte SEC_WEP = 2;
+    static final byte SEC_WPA2_PSK = 3;
+    static final byte SEC_WPA3_SAE = 4;
+    static final byte SEC_EAP = 5;
 
     private static final class NetEntry {
         NetworkCapabilities caps;
@@ -76,6 +82,8 @@ final class WifiLink {
     private static WifiLink instance;
 
     private final Context app;
+    // Reads the stream on its own thread; the join it may carry is ConnectivityManager work.
+    private final Handler main = new Handler(Looper.getMainLooper());
     private final Object lock = new Object();
     private final LinkedHashMap<Network, NetEntry> wifiNetworks = new LinkedHashMap<>();
     private byte[] last;
@@ -496,7 +504,23 @@ final class WifiLink {
         byte[] ssidBytes = FALLBACK_SSID;
         byte[] bssidBytes = FALLBACK_BSSID;
 
-        WifiInfo info = currentWifiInfo(caps);
+        // A head unit's own network stands in for the phone's while iOS is on it: it asked for
+        // that network over the car link, and wifid reads the association from this report.
+        LinkProperties car = AccessoryJoin.linkOf();
+        String carSsid = AccessoryJoin.ssidOf();
+        if (car != null && carSsid != null) {
+            props = car;
+            caps = null;
+            associated = true;
+            powered = true;
+            security = AccessoryJoin.securityOf();
+            ssidBytes = carSsid.getBytes(StandardCharsets.UTF_8);
+            if (ssidBytes.length > 32) ssidBytes = FALLBACK_SSID;
+        }
+
+        // On the head unit's network there is no WifiInfo for it to describe: the link
+        // properties above are the truth, and the phone's own network must not overwrite them.
+        WifiInfo info = carSsid == null ? currentWifiInfo(caps) : null;
         if (info != null) {
             int r = info.getRssi();
             if (r > -120 && r < 0) rssi = r;
@@ -699,8 +723,16 @@ final class WifiLink {
         }
     }
 
+    private static boolean joinOp(byte[] pkt) {
+        if (pkt.length < COMMAND_BYTES) return false;
+        ByteBuffer b = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN);
+        if (b.getInt() != CMD_MAGIC) return false;
+        b.getInt();  // seq
+        return b.getInt() == CMD_JOIN;
+    }
+
     @SuppressWarnings("deprecation")
-    private void handleCommand(byte[] pkt) {
+    private void handleCommand(byte[] pkt, byte[] join) {
         ByteBuffer b = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN);
         int magic = b.getInt();
         if (magic != CMD_MAGIC) return;
@@ -720,6 +752,23 @@ final class WifiLink {
                 }
             }
             publishScansIfStarted();
+        } else if (op == CMD_JOIN && join != null) {
+            ByteBuffer j = ByteBuffer.wrap(join).order(ByteOrder.LITTLE_ENDIAN);
+            if (j.getInt() != JOIN_MAGIC) return;
+            j.getInt(); // seq
+            int ssidLen = j.get() & 0xff;
+            int pskLen = j.get() & 0xff;
+            j.getShort(); // reserved
+            if (ssidLen <= 0 || ssidLen > 32 || pskLen > 64) return;
+            byte[] ssidBytes = new byte[ssidLen];
+            j.get(ssidBytes);
+            j.position(j.position() + (32 - ssidLen));
+            byte[] pskBytes = new byte[pskLen];
+            j.get(pskBytes);
+            String ssid = new String(ssidBytes, StandardCharsets.UTF_8);
+            String psk = new String(pskBytes, StandardCharsets.UTF_8);
+            // The join itself is main-thread work: ConnectivityManager callbacks arrive there.
+            main.post(() -> AccessoryJoin.begin(app, ssid, pskLen == 0 ? null : psk));
         }
     }
 
@@ -825,7 +874,13 @@ final class WifiLink {
                 byte[] cmd = new byte[COMMAND_BYTES];
                 while (true) {
                     readFully(in, cmd);
-                    handleCommand(cmd);
+                    // A join is one command and one record, written as a pair.
+                    byte[] join = null;
+                    if (joinOp(cmd)) {
+                        join = new byte[JOIN_BYTES];
+                        readFully(in, join);
+                    }
+                    handleCommand(cmd, join);
                 }
             } catch (IOException ignored) {
             }

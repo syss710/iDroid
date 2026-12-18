@@ -669,6 +669,13 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
     while (wifi::next_command(*cmd_cursor, &cmd, &next_seq)) {
       *cmd_cursor = next_seq;
       if (!write_all(fd, &cmd, sizeof cmd)) return false;
+      // A join is one command and one record: the client reads the record before the next
+      // command, so the pair is never interleaved with anything else.
+      if (cmd.op == wifi::kCmdJoin) {
+        wifi::Join join{};
+        if (!wifi::join_record(cmd.seq, &join)) return false;
+        if (!write_all(fd, &join, sizeof join)) return false;
+      }
     }
     return true;
   };
