@@ -19,6 +19,8 @@
 #include "../../kernel/shm.h"
 
 namespace idroid {
+// ipc.cpp names the running image when it traces a Bluetooth message.
+char g_exe_path[1024] = "fileporttest";
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   return pthread_create(t, attr, fn, arg);
 }

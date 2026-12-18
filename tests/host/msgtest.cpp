@@ -29,6 +29,8 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
+// ipc.cpp names the running image when it traces a Bluetooth message.
+char g_exe_path[1024] = "msgtest";
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
