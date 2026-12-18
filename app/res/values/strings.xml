@@ -155,6 +155,8 @@
     <string name="bluetooth_address_invalid">Enter a valid Bluetooth address</string>
     <string name="bluetooth_address_failed">Could not save the address</string>
     <string name="bluetooth_address_restart">Takes effect after iDroid restarts</string>
+    <string name="carplay_wifi">Car head unit Wi-Fi</string>
+    <string name="carplay_wifi_detail">Choose the head unit\'s network and the AirPlay service iOS may reach on it</string>
     <string name="save">Save</string>
     <string name="clear">Clear</string>
     <string name="folder_ready">Folder approved. Connect in iDroid Assistant in iOS.</string>

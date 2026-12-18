@@ -457,6 +457,10 @@ public final class SettingsActivity extends Activity {
                             }
                         }).show();
             }
+        } else if (request == AccessorySession.REQUEST_NEARBY_WIFI) {
+            // The grant was the last thing the head unit's hotspot ask waited for.
+            if (results.length == 1 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                AccessorySession.requestHotspot(this);
         }
     }
 
@@ -1583,6 +1587,11 @@ public final class SettingsActivity extends Activity {
                                 : getString(R.string.bluetooth_address_value, address),
                         v -> RadioAddress.show(this, this::render));
             }
+            // The head unit's own Wi-Fi link: discovery is scoped to a Network, which only
+            // Android 14's NsdManager takes.
+            if (Build.VERSION.SDK_INT >= 34)
+                row(g, getString(R.string.carplay_wifi), getString(R.string.carplay_wifi_detail),
+                        v -> AccessorySession.show(this));
             boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
                     getString(on ? R.string.settings_audio_effects_on

@@ -153,6 +153,8 @@
     <string name="bluetooth_address_invalid">请输入有效的蓝牙地址</string>
     <string name="bluetooth_address_failed">无法保存该地址</string>
     <string name="bluetooth_address_restart">重启 iDroid 后生效</string>
+    <string name="carplay_wifi">车机 Wi-Fi</string>
+    <string name="carplay_wifi_detail">选择车机所在的网络，以及 iOS 可以在该网络上访问的 AirPlay 服务</string>
     <string name="save">保存</string>
     <string name="clear">清除</string>
     <string name="folder_ready">已授权。请在 iOS 的 iDroid 助手中连接安卓目录。</string>
