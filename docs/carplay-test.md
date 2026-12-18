@@ -218,7 +218,63 @@ IsCarplayNetwork = True     PRIVATE_MAC_ADDRESS_TYPE = 3
 
 但真正「加入这个网络」的两个 ioctl 一次都没到过 Wi-Fi 桥：`SIOCSA80211` 的 `type 1`（暂存 SSID）与 `type 20`（ASSOCIATE）计数都是 0。日志里出现的是另一批我们不认识、只回 `ok` 什么都不做的类型：`25`、`47`、`365`、`382`、`383`（4104 字节，载荷以 `<?xml` 开头）、`470`–`485`、`571/572`、`582`。连 `SCAN_REQ`（`type 10`）与 `SCAN_RESULT`（`type 11`）也是 0 次——iOS 26 压根不用我们实现的那套接口。
 
-结论：`kernel/wifi.cpp` 那段对 iOS 26 事实上是个**桩**——客体能上网是因为面板直接把宿主 en0 的关联状态报给它，不需要真的扫描或加入。要让它加入车机热点，得先把这批未知类型的语义还原出来，属于重新对齐一整套驱动契约，不是一个补丁的事。
+结论：`kernel/wifi.cpp` 那段对 iOS 26 事实上是个**桩**——客体能上网是因为面板直接把宿主 en0 的关联状态报给它，不需要真的扫描或加入。走驱动这条路要把上面那批未知类型的语义都还原出来，属于重新对齐一整套契约。
+
+### 换一条路：面板自己做那次加入
+
+不必走驱动。车机把「加哪张网」写在 iAP2 里，从头到尾都在我们手上——**`0x4301 CarPlayStartSession`**，车机在收到客体说「CarPlay 可用」之后立刻发的一帧。字段结构（对着 DiPlay 自己的解码日志对出来的，参数是「大端 u16 长度 + u16 id」，长度**包含**自己那四字节头）：
+
+| 参数 | 内容 |
+| --- | --- |
+| `1` → `0` | SSID（NUL 结尾） |
+| `1` → `1` | passphrase |
+| `1` → `2` | channel（0 = auto） |
+| `1` → `3` | 车机自己的地址（IPv4 或 IPv6 链路本地，两者都见过） |
+| `1` → `4` | securityType（2 = WPA2） |
+| `2` | airPlayPort（u32 大端，实测 7000） |
+
+于是面板（`AccessoryStart`）在收到的入站 iAP2 字节流里认出这一帧，直接：
+
+1. 用 `AccessoryJoin` 加入这张网（`WifiNetworkSpecifier`，仅本机使用）；
+2. 把车机点名的端点发布成 `accessory-route`，客体的 `connect` 因此被 scope 到那张网；
+3. 让 `WifiLink` 把该网的关联状态报给客体，`wifid` 于是看到「已在车机网络上」。
+
+这次加入按**独占**处理：这台机器报 `isStaConcurrencyForLocalOnlyConnectionsSupported() == false`，也就是加入车机热点时手机自己的 Wi-Fi 会断（真 iPhone 连 CarPlay 时同样如此）。车机蓝牙链路一断就释放，手机自己回到原网络。
+
+注意 iAP2 帧可能比 RFCOMM 的 MTU 长，一帧会分成几段到达，转储时要跨段重组，否则会当成不完整而跳过。
+
+### 又一个真 bug：重复 `connect()` 被当成新的路由请求
+
+通了 Wi-Fi 之后的表现是「车机侧 `airplay TCP accepted`，然后 1 毫秒 `peer EOF`」，客体一个字节都不发。`--log missing,trap --only airplayd` 才看见真相：
+
+```
+[18446] connect(0x7, …) = errno 0x24     ← EINPROGRESS，非阻塞 connect
+  … kevent 报告可写 …
+[18446] connect(0x7, …) = errno 0x33     ← 本该是 EISCONN，却成了 ENETUNREACH
+```
+
+iOS 非阻塞连接之后会**再调一次 `connect()` 取结果**。内核当时把这次调用当成新的路由请求，又把已连接的 socket 交给 App 去 `Network.bindSocket`——对已连接的 socket 必然失败，失败被当成「连接失败」回 `ENETUNREACH`，airplayd 于是把它关掉。修法是让已连接的 socket 直接放行，由宿主回 `EISCONN`。
+
+### 现在的位置
+
+修完之后整条链路的实测：iAP2 报文序列与真 iPhone 13 **逐条一致**，车机侧 `airplay TCP accepted`，客体真的连上了车机。剩下的墙在 AirPlay 协议本身：
+
+| 环节 | 真 iPhone 13 | 客体 |
+| --- | --- | --- |
+| 连上 7000 后第一个动作 | 立刻 `POST /pair-setup` | 连上、查 `SO_ERROR`、`getpeername`/`getsockname`、**关掉**，2 秒后重试 |
+
+另外为排除 Bonjour：客体确实在发 mDNS，但只查 `_companion-link._tcp.local`（Continuity），**从来没查过 `_airplay._tcp`**。所以卡点不是记录解析不到，而是 airplayd 拿不到「开始这次 AirPlay 会话」的指令，或者拿到后在做前置检查时放弃。
+
+诊断这几段用的观测点都在 `missing` 类别里，不必开 `trap`：
+
+```
+accessory route: /usr/libexec/airplayd fd 6 port 7000 -> index 23 scoped
+accessory route: /usr/libexec/airplayd fd 6 already connected
+accessory send …: <客体在这个 socket 上写的前 48 字节>
+mdns send len=58: …_companion-link._tcp.local…
+```
+
+要看某个守护进程自己的系统调用与 stderr，把 `files/ikernel.args` 改成 `--log bluetooth,missing,wifi,trap` 加 `--only airplayd,carkitd`：`--only` 只影响 `trap/enter/vm/path` 这些细粒度类别，`missing` 仍然全局；客体写到 fd 2 的内容也会被记进 `ikernel.log`（`carkitd` 的 `#ExternalAccessory` 日志就是这么看到的）。
 
 顺带两条踩坑记录：`io.github.hypercar` 在本机也监听同一个 iAP2 UUID（`00000000-deca-fade-deca-deafdecacafe`），SDP 解析会随机选中它的记录，表现为车机连上后被对方 1 毫秒断掉；测试期间须 `am force-stop io.github.hypercar`。另外 `BluetoothAdapter.setScanMode` 已移除，见上一节。
 
