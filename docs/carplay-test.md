@@ -143,3 +143,22 @@ adb shell run-as dev.idroid.panel.fork grep -E "accessory|carplay|airplay" files
 3. **回传给车机**：编码后的帧由 iOS 自己的 `airplayd` 发给显示端——这一段是 iOS 原生行为，不需要我们再写，但需要前两段先成立。
 
 第 1、2 两段已具备，第 3 段是 iOS 自己的事。所以现在的预期是**有可能出画面**，但第一次跑需要看日志确认编码链是否真的被调用。
+
+## 8. 用 DiPlay 当车机（实测记录）
+
+DiPlay（`com.shihab.diplay.cn`）能配真实 iPhone 13，是一个可靠的对照端。2026-12-18 在这台 Xiaomi 15 Pro 上联调的结果：
+
+**已修好的真问题**：`kernel/bluetooth.cpp` 读 `IDROID_IAP_IN` 决定是否监听配件的入站 iAP2 通道，但全仓库没有任何地方设置它——所有构建里这道门都是关的。车机按 iAP2 连过来时，L2CAP 通道建立（`bt-radio BR channel=64 code=4`）后立刻被本机断开（`local disconnect reason=19`）。现在随面板蓝牙一起设置，`iap-accept` 线程与 `Incoming RFCOMM listening` 都出现在日志里。
+
+**仍然卡住的一步**：DiPlay 的「选择 iPhone」列的是它配对过的设备（其中有这台手机），选中后显示「正在连接 iPhone…」，随后「暂时找不到 iPhone」。它的日志每次尝试都是：
+
+```
+phase=WIRELESS teardown resource=AirPlay service / Bonjour / wireless hotspot
+elapsedMs=4010
+```
+
+也就是它先起热点、AirPlay 服务与 Bonjour，然后等 iPhone 连过来，4 秒超时拆除。而这台手机侧内核**没有任何 BR 活动**——realme 没有发起经典蓝牙连接。
+
+原因：DiPlay 先要用 BLE 找到 iPhone 才进入配对与连接，而 iDroid 的 BLE 只有单条中央角色连接（`docs/bluetooth.md`：未实现 BLE 外设与 LE 安全管理），iOS 侧不对外广播，DiPlay 因此看不到它。
+
+**要打通需要**：把 iOS 的 LE 广播与扫描结果桥到 Android 的 advertiser / scanner，让 `carkitd` 能像在真机上那样发现车机。这是一块新功能，不是修 bug。
