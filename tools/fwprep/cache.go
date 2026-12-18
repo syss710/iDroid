@@ -76,7 +76,64 @@ func adrpAdd(pc uint64, r uint32, addr uint64) (uint32, uint32) {
 // what must be there otherwise, and so is what sum is of: the way to check the firmware's
 // instructions without having them here). New ones go here; `fwprep cache -patch-only` adds them to
 // a prepared cache.
+// Guard the whole instruction range without embedding firmware excerpts.
+var screenPatchDigests = map[uint64][]string{
+	0x19746F2F4: {"33db5cbb09656988e94e956aa7677cd178c424e4f66dbeb2a53a9a4178711273"},
+	0x19746F450: {"f22963d27f3e5e24710c0ae930d390993707501b391e6a83fa4a9d31ee9ede98"},
+	0x197471A64: {"1a6e5ebe682449e2071f7baf5ac72959294721cc1bea3d92ad799a25bcf6e7d8"},
+	0x197471A70: {
+		"54f8929917a71f4cd88a335dfb8239a0c69b2cd639640c37e6a65875d7f0dd18",
+		"3a3107c79b5a315a449376f25c0081f774c45cbb28e6c66ea8b1bb63d7e0993a", // v1-v4 CompleteFrames
+	},
+	screenAdapterAddress: {
+		"ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7", // clean padding
+		"2a269742ab5b16c7506ed147cdcbffc688b2b79531097d93beee4f619ed158a9", // screen v3
+		"0b15a7d47caf6371b6aa88dec2d0cecdd4bf01bbd24cf653b4f642a123932c74", // screen v4
+	},
+}
+
+// Reserve the same amount across revisions, including trailing zeros.
+// A shorter replacement must never leave an old tail in executable memory.
+const screenAdapterAddress = 0x1980F5000
+
+func screenAdapterWords() []uint32 {
+	words := make([]uint32, 4096/4)
+	if len(screenAdapter) == 0 || len(screenAdapter) > len(words) {
+		panic("invalid screen adapter length")
+	}
+	copy(words, screenAdapter)
+	return words
+}
+
 var codePatches = []codePatch{
+	// Screen streaming, 24B156. The ftvc wrapper expects hardware DPB metadata
+	// that H264SW does not supply. It discards even changed reference frames.
+	// Select avc1 only for ftvc, keep other FourCCs, and request IOSurface
+	// backing for the screen pool so the virtual framebuffer can acquire it.
+	{addr: 0x19746F2F4, words: []uint32{
+		0x528ECC68, 0x72ACCE88, 0x6B08007F, // compare w3 with ftvc
+		0x528C6628, 0x72AC2EC8, 0x1A830103, 0xB9013A63, // select and store
+	}},
+	// Use the public RealTime hint instead of the hardware usage preset
+	// for screen streaming. Keep the session in x0 and pass CFBooleanTrue.
+	{addr: 0x19746F450, words: []uint32{
+		0xF024AD28, 0xF944C501, // x1 = kVTCompressionPropertyKey_RealTime
+		0xB0246928, 0xF9406502, // x2 = kCFBooleanTrue
+		0x80000000 | branch(0x19746F460, 0x19810E210), // VTSessionSetProperty
+	}},
+	// 24B156 screen VTCompressionSessionEncodeFrame call only. Supply
+	// the callback refCon as argument 7. The adapter lives in verified
+	// zero padding of the .06 executable mapping's 16 KiB header page.
+	// It calls VTCompressionSessionEncodeFrame itself on fallback.
+	{addr: screenAdapterAddress, words: screenAdapterWords()},
+	{addr: 0x197471A64, words: []uint32{
+		0xAA1303E6, 0x80000000 | branch(0x197471A68, screenAdapterAddress),
+	}},
+	// The adapter completes software submissions itself. Keep x21 as
+	// the EncodeFrame status and preserve both source ownership paths.
+	{addr: 0x197471A70, words: []uint32{
+		0x35000440, branch(0x197471A74, 0x197471AFC), insnNop, insnNop, insnNop,
+	}},
 	// QuartzCore: no Metal device exists, so the window server composites in software.
 	// CA::WindowServer::AccelServer::renderer() becomes a jump to Server::sw_renderer()
 	// (the CPU renderer every server carries); render_update/render_surface take whatever
@@ -1063,7 +1120,7 @@ func applyCodePatches(b []byte) (int, error) {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
-			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
+			if off > uint64(len(b)) || uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
 			same := true
@@ -1071,13 +1128,20 @@ func applyCodePatches(b []byte) (int, error) {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
 			}
 			if !same {
+				if want, screen := screenPatchDigests[p.addr]; screen || p.sum != "" {
+					have := sha256.Sum256(b[off : off+uint64(len(p.words))*4])
+					digest := hex.EncodeToString(have[:])
+					if screen && !slices.Contains(want, digest) {
+						return 0, fmt.Errorf("screen encoder at %#x does not match 24B156", p.addr)
+					}
+					if p.sum != "" && digest != p.sum {
+						return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
+					}
+				}
 				for i, w := range p.expect {
 					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
 						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
-				}
-				if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
-					return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
 				}
 				todo = append(todo, located{p, off})
 			}
@@ -1314,7 +1378,7 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
 )
 
