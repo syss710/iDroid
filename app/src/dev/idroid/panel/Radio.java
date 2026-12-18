@@ -34,6 +34,9 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   Radio(Context context) {
     this.context = context;
     adapter = context.getSystemService(BluetoothManager.class).getAdapter();
+    // The controller answers AVDTP in plain Java; this is where its negotiation shows up.
+    if (android.util.Log.isLoggable("iDroidBLE", android.util.Log.INFO))
+      Avdtp.trace = line -> android.util.Log.i("iDroidBLE", line);
   }
 
   void run(InputStream in, OutputStream out) throws IOException, InterruptedException {

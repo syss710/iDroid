@@ -12,6 +12,8 @@ final class Avdtp {
     void packet(byte[] rtp);
     void stop();
   }
+  // Installed by the panel; null where the protocol runs on its own.
+  static java.util.function.Consumer<String> trace;
   private final Output output;
   private byte[] config;
   private int rate;
@@ -58,8 +60,11 @@ final class Avdtp {
         if (n != 6 || p[at] != 0 || p[at + 1] != 0)
           return false;
         int fmt = p[at + 2] & 255, opts = p[at + 3] & 255;
+        // A2DP 1.3 section 4.3.2: each field is a mask of the values it allows, so the
+        // sampling frequency's nibble is one bit (0x20 is 44.1 kHz, 0x10 is 48 kHz) and
+        // the channel mode's is one bit too — joint stereo (0x08) as ordinary as stereo.
         hz = (fmt >> 4) == 2 ? 44100 : (fmt >> 4) == 1 ? 48000 : 0;
-        if (hz == 0 || Integer.bitCount(fmt & 7) != 1 || (fmt & 8) != 0 || Integer.bitCount(opts & 240) != 1
+        if (hz == 0 || Integer.bitCount(fmt & 15) != 1 || Integer.bitCount(opts & 240) != 1
             || Integer.bitCount(opts & 12) != 1 || Integer.bitCount(opts & 3) != 1 || (p[at + 4] & 255) < 2
             || (p[at + 5] & 255) > 53 || (p[at + 4] & 255) > (p[at + 5] & 255))
           return false;
@@ -129,6 +134,12 @@ final class Avdtp {
         default:
           err = 25;
       }
+    // Which step of the negotiation this controller answered, and whether it accepted.
+    // This class stays plain Java — tests/android/ClassicTest runs it on a desktop JVM —
+    // so the panel installs the logger (Radio).
+    if (trace != null)
+      trace.accept("avdtp op=" + op + " err=" + err + " config=" + (config == null ? 0 : config.length)
+          + " opened=" + opened + " streaming=" + streaming + " rate=" + rate);
     if (err != 0) {
       if (op == 3 || op == 5)
         body = new byte[] {7, (byte) err};

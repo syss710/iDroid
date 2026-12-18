@@ -30,11 +30,14 @@ final class MediaSink implements Avdtp.Output {
   public boolean start(int rate) {
     stop();
     AudioDeviceInfo d = device();
-    if (d == null)
+    if (d == null) {
+      android.util.Log.w("iDroidBLE", "no A2DP output for " + address);
       return false;
+    }
     try {
       System.loadLibrary("idroidsbc");
     } catch (UnsatisfiedLinkError e) {
+      android.util.Log.w("iDroidBLE", "no SBC decoder", e);
       return false;
     }
     worker = new Thread(() -> play(d, rate), "bt-media");
