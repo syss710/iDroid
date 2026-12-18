@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 #include "bluetooth_acl.h"
 #include "log.h"
@@ -59,6 +60,17 @@ bool transfer(int fd, uint8_t* p, size_t size, bool sending) {
   return true;
 }
 
+std::string hex(const uint8_t* p, unsigned n) {
+  static const char digits[] = "0123456789abcdef";
+  std::string text;
+  text.reserve(n * 2);
+  for (unsigned i = 0; i < n; ++i) {
+    text.push_back(digits[p[i] >> 4]);
+    text.push_back(digits[p[i] & 15]);
+  }
+  return text;
+}
+
 // Bluetooth Core, Vol 4 parts A and E: H4 command and Command Complete.
 // Only expose the capabilities modeled by the development controller.
 void* controller(void* arg) {
@@ -70,6 +82,9 @@ void* controller(void* arg) {
   uint8_t header[4], params[255];
   uint8_t events[8]{}, le_events[8]{}, random_address[6]{}, scan[7]{};
   uint8_t eir[241]{}, name[248]{}, cod[3]{}, scan_enable = 0;
+  // The panel's radio is the only one on air: a car can only find this phone if the
+  // guest's local name and its inquiry/page scan state are pushed there.
+  bool presence_dirty = true;
   uint8_t sequence = 0;
   uint8_t peer[7]{};
   bool listed = false;
@@ -148,9 +163,13 @@ void* controller(void* arg) {
         stop_le = now + std::chrono::seconds(3);
       uint8_t request = (scanning || ((previous & 1) && now < stop_le) ? 1 : 0) |
                         (deadline != Clock::time_point::max() ? 2 : 0);
-      if (radio < 0 && (request || listen) && now >= retry) {
+      // Scan enable 2 is inquiry scan plus page scan: the state a car's own
+      // discovery expects, so it keeps the session open on its own.
+      const bool visible = scan_enable != 0;
+      if (radio < 0 && (request || listen || visible) && now >= retry) {
         radio = panel_radio();
         previous = 0;
+        presence_dirty = true;
         uint8_t enable = 13;
         if (listen && radio >= 0 && !transfer(radio, &enable, 1, true)) {
           close(radio);
@@ -170,7 +189,16 @@ void* controller(void* arg) {
         } else
           previous = request;
       }
-      if (!listen && !request && radio >= 0 && !connecting && !connected) {
+      if (radio >= 0 && presence_dirty) {
+        uint8_t frame[] = {17, scan_enable, static_cast<uint8_t>(strnlen(reinterpret_cast<char*>(name), sizeof name))};
+        presence_dirty = false;
+        if (!transfer(radio, frame, sizeof frame, true) || !transfer(radio, name, frame[2], true)) {
+          ILOG(kBluetooth, "bt-radio presence send failed");
+          shutdown(radio, SHUT_RDWR);
+        } else
+          ILOG(kBluetooth, "bt-radio presence=%u name=%.*s", scan_enable, frame[2], name);
+      }
+      if (!listen && !request && !visible && radio >= 0 && !connecting && !connected) {
         // Keep the session across a short gap between classic-only inquiries.
         if (idle_close == Clock::time_point::max()) idle_close = now + std::chrono::milliseconds(1500);
         if (now >= idle_close) {
@@ -202,7 +230,7 @@ void* controller(void* arg) {
       ILOG(kBluetooth, "bt-hci LE test report");
     }
     auto wake = std::min({report, deadline, next_adv, stop_le, idle_close, accept_by});
-    if (live && radio < 0 && (listen || scanning || deadline != Clock::time_point::max()))
+    if (live && radio < 0 && (listen || scanning || scan_enable || deadline != Clock::time_point::max()))
       wake = std::min(wake, retry);
     if (wake != Clock::time_point::max() || radio >= 0) {
       int ms =
@@ -816,9 +844,10 @@ void* controller(void* arg) {
         if (header[3] != 1 || params[0] > 1) event[6] = 0x12;
         break;
       case 0x0c13:
-        if (header[3] == sizeof name)
+        if (header[3] == sizeof name) {
           memcpy(name, params, sizeof name);
-        else
+          presence_dirty = true;
+        } else
           event[6] = 0x12;
         break;
       case 0x0c14:
@@ -840,9 +869,10 @@ void* controller(void* arg) {
         event[2]++;
         break;
       case 0x0c1a:
-        if (header[3] == 1 && params[0] <= 3)
+        if (header[3] == 1 && params[0] <= 3) {
           scan_enable = params[0];
-        else
+          presence_dirty = true;
+        } else
           event[6] = 0x12;
         break;
       case 0x0c51:
@@ -850,9 +880,13 @@ void* controller(void* arg) {
         event[2] += sizeof eir;
         break;
       case 0x0c52:
-        if (header[3] == sizeof eir)
+        if (header[3] == sizeof eir) {
           memcpy(eir, params, sizeof eir);
-        else
+          // First byte is the FEC flag; the structures follow it.
+          unsigned used = sizeof eir;
+          while (used > 1 && !eir[used - 1]) --used;
+          ILOG(kBluetooth, "bt-hci extended-inquiry=%s", hex(eir + 1, used - 1).c_str());
+        } else
           event[6] = 0x12;
         break;
       case 0x1005:  // Read Buffer Size

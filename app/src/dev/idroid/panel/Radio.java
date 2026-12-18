@@ -7,6 +7,7 @@ import android.content.*;
 import android.net.wifi.WifiManager;
 import android.os.*;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -23,6 +24,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   private final GattLink link = new GattLink(events);
   private boolean running, owned, inquiry, registered;
   private boolean discovering;
+  private String panelName;
   private final BluetoothReports.Inquiry found = new BluetoothReports.Inquiry();
   private final Runnable stopDiscovery = this::stopDiscovery;
   private final Runnable replay = () -> {
@@ -63,6 +65,16 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
           new DataInputStream(in).readFully(answer);
           boolean accepted = state == 14;
           main.post(() -> answerIap(answer, accepted));
+          continue;
+        }
+        if (state == 17) {
+          // Classic presence: scan enable, then the guest's local name.
+          byte[] frame = new byte[2];
+          new DataInputStream(in).readFully(frame);
+          byte[] text = new byte[frame[1] & 255];
+          new DataInputStream(in).readFully(text);
+          int enable = frame[0] & 255;
+          main.post(() -> present(enable, new String(text, StandardCharsets.UTF_8)));
           continue;
         }
         if (state == 4) {
@@ -145,6 +157,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       writer.interrupt();
       main.post(() -> {
         releaseMulticast();
+        restore();
         if (incoming != null) incoming.stop();
         update(0);
         stopDiscovery();
@@ -688,6 +701,34 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     } catch (SecurityException ignored) {
     }
     endClassic(4);
+  }
+
+  // Android owns the one radio that is on air. A car finds this phone only if the guest's own
+  // name is applied here: the local name becomes the adapter name (restored when the session ends),
+  // so the car's paired-device list shows the guest rather than this phone's model name.
+  // Scan enable cannot follow: setScanMode became SystemApi in API 33 and is gone from API 37, so a
+  // car can only pair while the phone is made discoverable from Bluetooth settings.
+  private void present(int enable, String name) {
+    try {
+      if (adapter == null) return;
+      if (!name.isEmpty() && !name.equals(adapter.getName())) {
+        if (panelName == null) panelName = adapter.getName();
+        adapter.setName(name);
+      }
+      android.util.Log.i("iDroidBLE",
+          "guest presence scan-enable=" + enable + " name=" + name + " panel=" + adapter.getScanMode());
+    } catch (SecurityException denied) {
+      failed(253);
+    }
+  }
+
+  private void restore() {
+    try {
+      if (adapter != null && panelName != null) adapter.setName(panelName);
+    } catch (SecurityException ignored) {
+      // Permission revoked or radio switched off while the session ended.
+    }
+    panelName = null;
   }
 
   private void update(int state) {

@@ -160,18 +160,47 @@ DiPlay（`com.shihab.diplay.cn`）能配真实 iPhone 13，是一个可靠的对
 
 **已修好的真问题**：`kernel/bluetooth.cpp` 读 `IDROID_IAP_IN` 决定是否监听配件的入站 iAP2 通道，但全仓库没有任何地方设置它——所有构建里这道门都是关的。车机按 iAP2 连过来时，L2CAP 通道建立（`bt-radio BR channel=64 code=4`）后立刻被本机断开（`local disconnect reason=19`）。现在随面板蓝牙一起设置，`iap-accept` 线程与 `Incoming RFCOMM listening` 都出现在日志里。
 
-**仍然卡住的一步**：DiPlay 的「选择 iPhone」列的是它配对过的设备（其中有这台手机），选中后显示「正在连接 iPhone…」，随后「暂时找不到 iPhone」。它的日志每次尝试都是：
+**「找不到 iPhone」那次尝试**：选中后显示「正在连接 iPhone…」，随后「暂时找不到 iPhone」。它的日志每次尝试都是：
 
 ```
 phase=WIRELESS teardown resource=AirPlay service / Bonjour / wireless hotspot
 elapsedMs=4010
 ```
 
-也就是它先起热点、AirPlay 服务与 Bonjour，然后等 iPhone 连过来，4 秒超时拆除。而这台手机侧内核**没有任何 BR 活动**——realme 没有发起经典蓝牙连接。
+也就是它先起热点、AirPlay 服务与 Bonjour，然后等连接，4 秒超时拆除。而这台手机侧内核**没有任何 BR 活动**。
 
-原因：DiPlay 先要用 BLE 找到 iPhone 才进入配对与连接，而 iDroid 的 BLE 只有单条中央角色连接（`docs/bluetooth.md`：未实现 BLE 外设与 LE 安全管理），iOS 侧不对外广播，DiPlay 因此看不到它。
+### DiPlay 到底等什么（读源码得知，2026-12-18）
 
-**要打通需要**：把 iOS 的 LE 广播与扫描结果桥到 Android 的 advertiser / scanner，让 `carkitd` 能像在真机上那样发现车机。这是一块新功能，不是修 bug。
+早先的判断是「DiPlay 要用 BLE 找到 iPhone，所以 iDroid 得补 LE 外设广播」。**这个判断是错的**，DiPlay 从不用 BLE 扫手机。它的源码（`shihabal3amri/DiPlay`，`common/src/main/java/com/shilapi/xcertplay/`）写得很清楚：
+
+| 文件 | 行为 |
+| --- | --- |
+| `StartupPhonePicker.kt` | 只从**车机自己已配对**的设备里挑：设备缓存的 SDP 里有 iAP2 服务 `00000000-deca-fade-deca-deafdecacafe` 就当 iPhone，没有缓存时回落到「设备类是不是手机」。注释写明 `CarPlayController` 自己用 RFCOMM 打开这个服务 |
+| `PhoneBluetoothReceiver.kt` | 监听 `ACTION_ACL_CONNECTED`，注释是 "Optional Bluetooth wake-up path for the iPhone the user selected" |
+| `DiPlayBluetooth.kt` | 只用来读本机地址 |
+
+所以方向是**车机主动连手机**：它挑一个已配对的地址，用 iAP2 的 UUID 建 RFCOMM。那 4 秒超时里真正缺的是手机这边的 SDP 记录——`IDROID_IAP_IN` 没设置时 `IncomingRfcomm` 不监听，Android 的 SDP 里就没有这个服务，车机查不到，于是「找不到 iPhone」。这与上一节修掉的是同一个 bug。
+
+### 客体本来就把自己标成 Apple 设备
+
+内核把客体的 EIR 打出来（`bt-hci extended-inquiry=`）可以看到，`bluetoothd` 写了两次：名字 `iPhone`、7 个 16 位 UUID（`0x110A/110C/111F/112F/1132…` 整套 Apple 经典服务），第二份里还多了 16 字节 `1a29eaab0173bc881c454de166248d2d`，即 `{{ACCOUNT_7kj52vucl}}-E14D451C-88BC-7301ABEA291A` 的小端序——**这正是「支持无线 CarPlay 的 Apple 设备」在 EIR 里该带的 UUID**。客体还会执行 `Set Scan Enable = 2`（可被询问 + 可被连接）。
+
+但这套 EIR **上不了空口**：空口用的是 Android 自己的 EIR（名称、CoD、SDP 里的 16 位 UUID），我们改不了它。所以任何依赖「在 EIR 里看到 Apple UUID 才认这是 iPhone」的车机都不会认这台设备。DiPlay 不属于此类（它看 SDP 里的 iAP2 服务），别的车机可能属于。
+
+### 现在补上的：名称与在线状态
+
+客体说「我叫 iPhone、我可被发现」时，内核把这些推给面板（`bt-radio presence=<scan-enable> name=<name>`），面板把适配器名改成客体的名字，会话结束再改回去。实测：
+
+```sh
+adb shell dumpsys bluetooth_manager | grep -i '^  Name'
+#   Name: iPhone
+```
+
+**改不了的那一半**：`scan-enable=2` 无法跟随。`BluetoothAdapter.setScanMode` 在 API 33 已是 SystemApi，API 37 里连符号都没了（只剩 `getScanMode()`），所以面板只能读到自己停在 `21`（`SCAN_MODE_CONNECTABLE`，可连接但不可被发现）。车机第一次配对时，仍需在系统蓝牙设置里把本机临时设为可被发现；配对之后车机按已知地址连接，不再需要可发现。
+
+### 这一步之后还差什么
+
+车机→手机的 iAP2 通道现在是通的（监听已起、SDP 有记录），但**还没有用第二台设备实测过**。真正要看的下一件事是车机连上后 iAP2 里的 Wi-Fi 凭证交换，也就是 `0x4300/0x4301`（新协议）或 `0x5702/0x5703`（旧协议）。再往后是 FairPlay——和「投屏到 Mac」是同一堵墙，见第 7 节。
 
 ## 9. 屏幕镜像为什么一直转圈
 

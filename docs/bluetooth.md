@@ -109,6 +109,22 @@ CarPlay 的音频**不经过面板通道**，因此不存在上面这个争用�
 | 麦克风 | ✅ 设置里打开「麦克风输入」并授权后，语音备忘录可录到声音 |
 | 通话 / HFP、入耳检测、电量、降噪、空间音频 | 未验证 |
 
+## 主机可见性：名称与扫描状态
+
+空口上的那台设备是 Android 的适配器，不是虚拟控制器。客体自己写好的本地名称与 `Set Scan Enable` 只能这样反映过来：
+
+| 客体命令 | 内核行为 | 面板行为 |
+| --- | --- | --- |
+| `Write Local Name`（`0x0c13`） | 存下 248 字节名称 | 把适配器名改成它，会话结束时改回原值 |
+| `Write Scan Enable`（`0x0c1a`） | 存下 0–3，非零时保持电台会话不关闭 | 只记录，原因见下 |
+| `Write Extended Inquiry Response`（`0x0c52`） | 存下；首字节是 FEC 标志，EIR 结构从第二字节起 | 无 |
+
+推给面板的帧是 `{17, scan-enable, 名称长度, 名称}`，日志里是 `bt-radio presence=<scan-enable> name=<name>`。EIR 另有一条 `bt-hci extended-inquiry=` 的十六进制转储，用来核对客体把自己标成了什么——实测它带 `{{ACCOUNT_7kj52vucl}}-E14D451C-88BC-7301ABEA291A`，见 `docs/carplay-test.md` 第 8 节。
+
+`Set Scan Enable` 只做记录：`BluetoothAdapter.setScanMode` 从 API 33 起是 SystemApi，API 37 的公开接口里连符号都没了（只剩 `getScanMode()`）。面板因此停在 `SCAN_MODE_CONNECTABLE`——可被连接，不可被发现。需要配对时要在系统蓝牙设置里临时把本机设为可被发现；配好之后按已知地址连接就不需要了。
+
+同理，客体的 EIR 上不了空口：Android 的 EIR 由它按名称、CoD 和 SDP 里的 16 位 UUID 自己生成，注入不了任意的 128 位 UUID。
+
 ## 已知限制
 
 - 一条活动链路。`ClassicSdp`、`Rfcomm`、`Avdtp` 只处理有限的服务与信令。
