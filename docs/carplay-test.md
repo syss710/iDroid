@@ -33,20 +33,17 @@ adb install -r build/apk/idroid.apk
 
 判据：`dumpsys package dev.idroid.panel.fork | grep versionCode` 是新号码。
 
-**首次启动必须让 fwprep 重新裁剪固件**，否则 `caraccessoryd`/`carkitd` 仍是禁用状态，设置里的 CarPlay 页什么都不显示。装在手机上的数据卷要重跑一次准备：
+**装完新包要重启一次 iDroid**，让 fwprep 把新改动补到已有的固件根上。固件不是装好就能启动的：第一次准备时 fwprep 裁剪了 `launchd.plist`（禁掉上百个在这台机器上无意义或会崩溃的守护进程）、写了 `disabled.plist`、给 `dyld_shared_cache_arm64e` 打了代码补丁，这些都留在数据卷里，之后不再重做——除非版本号变了。
+
+两个版本号决定要不要重做：`launchdPruneVersion`（裁剪规则）与 `phoneCachePatchVersion`（缓存代码补丁）。每次启动 `fwprep job` 都会比对它们，对不上就补。本版要启用 `caraccessoryd`/`carkitd`，并把屏幕编码适配器写进缓存，所以**升级后重启一次即可**，不必清数据或重装固件。
+
+判据：
 
 ```sh
-adb shell am force-stop dev.idroid.panel.fork
-# 打开 iDroid，按首次引导让它重新准备数据；或在应用内清缓存后重进
-```
-
-判据（任一条成立即说明裁剪生效）：
-
-```sh
-adb shell run-as dev.idroid.panel.fork grep -c caraccessoryd files/root/System/Library/xpc/launchd.plist
+adb shell run-as dev.idroid.panel.fork cat files/root/System/Library/Caches/idroid/cache-patches.version
 adb shell run-as dev.idroid.panel.fork cat files/root/private/var/db/com.apple.xpc.launchd/disabled.plist | strings | grep car
 ```
-第二条应该**没有**输出（两个标签都已从禁用表移除）。
+第一条应是 `phone-11`（本版带入适配器补丁），第二条应该**没有**输出（两个 CarPlay 标签已从禁用表移除）。
 
 ## 2. 起蓝牙
 
