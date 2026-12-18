@@ -309,7 +309,14 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"));
             if (cmd.contains("--android-bluetooth")) BluetoothLink.configure(c, builder);
-            if (device == Device.PHONE) configureAvc(builder);
+            if (device == Device.PHONE) {
+                configureAvc(builder);
+                // A head unit reaches an iPhone as the accessory, not the other way round: it
+                // opens a classic RFCOMM channel to the phone's iAP2 service. That listener is
+                // off unless asked for, and only a device already bonded with this phone gets
+                // past IncomingIap's checks.
+                builder.environment().put("IDROID_IAP_IN", "1");
+            }
             process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
