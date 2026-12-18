@@ -40,7 +40,10 @@ int vt_screen_encode(Ref session, Ref image, Time pts, Time duration, Ref option
     f.session = session;
     f.width = API(Size, 0x1b0f2107c, Ref)(image);
     f.height = API(Size, 0x1b0f210d4, Ref)(image);
-    f.force = options && API(unsigned char, 0x180644f44, Ref, Ref)(options, KEY(0x1e0a16970));
+    // ForceKeyFrame holds a CFBoolean: the caller asks for a keyframe only when it reads
+    // true. Testing the looked-up object itself keeps kCFBooleanFalse from asking too.
+    Ref request = options ? API(Ref, 0x180644f44, Ref, Ref)(options, KEY(0x1e0a16970)) : 0;
+    f.force = request == KEY(0x1e01940c8);
     f.pts_us = pts.scale > 0 ? (pts.value / pts.scale) * 1000000 +
         (pts.value % pts.scale) * 1000000 / pts.scale : 0;
     // Scope the optional snapshot read to this lock on this thread. Older
