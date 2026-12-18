@@ -20,6 +20,7 @@ final class ClassicSdp {
     av = new Avdtp(sink);
   }
   static final UUID HF = UUID.fromString("0000111e-0000-1000-8000-00805f9b34fb");
+  private static final UUID AUDIO_SINK = UUID.fromString("0000110b-0000-1000-8000-00805f9b34fb");
   private boolean configured, accepted;
   private UUID[] services;
   private byte[] pending;
@@ -44,8 +45,15 @@ final class ClassicSdp {
   void accessoryLost() {
     rf.accessoryLost();
   }
+  // The guest is not offered an A2DP sink. Android already holds the accessory's A2DP
+  // link, and a second logical one inside iOS competes for the same physical output: the
+  // negotiation reaches Open and then no media ever flows, so the output appears in iOS
+  // and plays nothing. Its own speaker output is the path that sounds — the panel carries
+  // it and Android sends it on to the accessory. (A CarPlay head unit is a different
+  // matter: carkitd hands audio to the accessory's own transport, not to this one.)
+  private static final boolean A2DP_SINK_OFFERED = false;
   void services(UUID[] ids) {
-    stereo = Arrays.asList(ids).contains(UUID.fromString("0000110b-0000-1000-8000-00805f9b34fb"));
+    stereo = A2DP_SINK_OFFERED && Arrays.asList(ids).contains(AUDIO_SINK);
     services = ids.clone();
     handsfree = Arrays.asList(ids).contains(HF);
     accessory = Arrays.asList(ids).contains(BluetoothReports.IAP_ACCESSORY);
@@ -351,7 +359,7 @@ final class ClassicSdp {
             word(attrs, id);
           }
         }
-        if (id == 0x110b && av.available()) {
+        if (id == 0x110b && A2DP_SINK_OFFERED && av.available()) {
           if (protocol) {
             byte[] desc = {9, 0, 4, 53, 16, 53, 6, 25, 1, 0, 9, 0, 25, 53, 6, 25, 0, 25, 9, 1, 3};
             attrs.write(desc, 0, desc.length);

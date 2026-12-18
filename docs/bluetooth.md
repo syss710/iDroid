@@ -84,7 +84,9 @@ Android 返回已发现配件的 Wireless iAP [服务 UUID](https://wiomoc.de/mi
 
 A2DP 走 `Avdtp` + `MediaSink`：只有对应设备是 Android 当前立体声输出时才解码播放，解码器是 BlueZ 的 SBC（`libidroidsbc.so`）。`AudioNexus`（`bluetooth_nexus.h`）只向 `bluetoothd` 提供本进程的通道注册与空闲环映射，没有实现与 coreaudiod 的跨进程 Skywalk 数据交换。
 
-**同一个音箱有两条路，只能走一条。** iOS 的「iPhone 扬声器」把音频交给面板通道，Android 再用自己的 A2DP 送给音箱——这条路已经实测出声。iOS 的「音箱」输出则要求虚拟控制器再走一遍 A2DP：解码 SBC 后塞回 Android 的同一只音箱。这只音箱的物理 A2DP 链路已经在 Android 手里，第二条逻辑链路会和它争用同一个出口，实测无声（AVDTP 能协商到 Open，媒体通道没有数据）。因此离开 CarPlay 场景时，**建议不要对外宣告 A2DP 能力**，让音频统一走面板通道；`Avdtp.configure()` 的 joint stereo 修正是为这条路留的备选，不影响不宣告时的行为。
+**同一个音箱有两条路，只能走一条。** iOS 的「iPhone 扬声器」把音频交给面板通道，Android 再用自己的 A2DP 送给音箱——这条路实测出声。iOS 的「音箱」输出则要求虚拟控制器再走一遍 A2DP：解码 SBC 后塞回 Android 的同一只音箱。这只音箱的物理 A2DP 链路已经在 Android 手里，第二条逻辑链路会和它争用同一个出口，实测无声（AVDTP 能协商到 Open，媒体通道始终没有数据）。
+
+因此 `ClassicSdp.A2DP_SINK_OFFERED` 为 `false`：控制器不向 iOS 宣告 A2DP sink，iOS 只提供「iPhone 扬声器」一个输出，音频统一走面板通道。`Avdtp` 与 `MediaSink` 仍留在树里，`Avdtp.configure()` 的 joint stereo 修正在这条开关打开后即可生效。
 
 ### 与 CarPlay 的关系
 
@@ -103,8 +105,8 @@ CarPlay 的音频**不经过面板通道**，因此不存在上面这个争用�
 | iOS 重启后配对状态保留 | ✅ |
 | 音箱关机再开，Android 回连后 iOS 点一下即连 | ✅ |
 | 音频：「iPhone 扬声器」输出从音箱出声 | ✅ |
-| 音频：iOS 直接选音箱输出 | ❌ 两条路争用同一出口，见上 |
-| 麦克风 | ❌ 需先在设置里打开「麦克风输入」并授予录音权限 |
+| 音频：iOS 直接选音箱输出 | 不提供（`A2DP_SINK_OFFERED = false`），见上 |
+| 麦克风 | ✅ 设置里打开「麦克风输入」并授权后，语音备忘录可录到声音 |
 | 通话 / HFP、入耳检测、电量、降噪、空间音频 | 未验证 |
 
 ## 已知限制
