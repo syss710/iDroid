@@ -172,3 +172,34 @@ elapsedMs=4010
 原因：DiPlay 先要用 BLE 找到 iPhone 才进入配对与连接，而 iDroid 的 BLE 只有单条中央角色连接（`docs/bluetooth.md`：未实现 BLE 外设与 LE 安全管理），iOS 侧不对外广播，DiPlay 因此看不到它。
 
 **要打通需要**：把 iOS 的 LE 广播与扫描结果桥到 Android 的 advertiser / scanner，让 `carkitd` 能像在真机上那样发现车机。这是一块新功能，不是修 bug。
+
+## 9. 屏幕镜像为什么一直转圈
+
+控制中心点「屏幕镜像」只会显示「正在加载…」，列表里什么都没有。查下来是两层问题叠在 Bonjour 上，另有第三层在后面等着。
+
+### 第一层：Bonjour 的服务被 DNS 桥拿走了
+
+`tools/fwprep/launchd.go` 的 `ownJobs` 让 `idroid-dns` 接管 `com.apple.dnssd.service`（为让 libc 的 `getaddrinfo` 走 Android 的解析器，issue #210）。但 `idroid-dns` 只实现了**名称解析**，没有实现**服务浏览**：控制中心要浏览 `_airplay._tcp` 时连的是它，拿不到结果，于是一直转圈。
+
+判据是把服务还给 `mDNSResponder` 之后立刻出现 `_airplay`/`_raop` 查询，在那之前一条都没有。缓存里的归属这样看：
+
+```sh
+adb shell run-as dev.idroid.panel.fork cat \
+  files/root/System/Library/xpc/launchd.plist | strings | grep -c com.apple.dnssd.service
+```
+
+mDNSResponder 的 job 在 `/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist`；它只留 `com.apple.mDNSResponder.control` 和 `.log_utility` 时，Bonjour 就没有主人了。**注意**：直接停掉 `dev.idroid.dns` 会让 iOS 拿不到上游 DNS 服务器（`preferences.plist` 里是空的），要一起处理。
+
+### 第二层：大响应包收不到
+
+服务归还后查询能发出去，Mac 也回了：`_airplay._tcp` 的响应 665 字节，`_raop` 是 433 字节。而 iOS 只收到 **433**，**665 一次都没到**。已经排除的：
+
+- 组播加入是对的：`gif 4 → hif 23`，`ip link` 里 wlan0 就是 23
+- bind 也是对的：`/proc/net/udp` 里 app 的 uid 有 `0.0.0.0:14E9`
+- 同一个查询，Android 侧另开的监听 socket 能收到 665
+
+所以丢在 `kernel/bsd_net.cpp` 接收路径（`socket_message` 的 `recvmsg`）上，并且与包大小相关。排查时用的两个日志点在提交前已撤掉，需要时按同样位置加回。
+
+### 第三层：FairPlay，还没碰到
+
+前两层修好也只是"能发现"。AirPlay 会话要加密，iOS 作为发送端需要 FairPlay/MFi 硬件，iDroid 没有 SEP：日志里反复出现的 `com_apple_driver_FairPlayIOKit` 查找全部返回 0。CarPlay 的视频流走同一套加密，所以这一层同样适用——这也是"投屏到 Mac"和"CarPlay 出画面"共同的上限。
