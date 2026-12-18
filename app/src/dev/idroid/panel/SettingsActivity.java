@@ -1549,13 +1549,6 @@ public final class SettingsActivity extends Activity {
                 v -> Installer.manageHelper(this, current));
         if (current == Device.PHONE)
             row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
-        if (current == Device.PHONE && BluetoothLink.available(this)) {
-            String address = RadioAddress.summary(Kernel.home(this));
-            row(g, getString(R.string.bluetooth_address),
-                    address == null ? getString(R.string.bluetooth_address_none)
-                            : getString(R.string.bluetooth_address_value, address),
-                    v -> RadioAddress.show(this, this::render));
-        }
         row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                 v -> AndroidFolder.choose(this, current));
     }
@@ -1583,6 +1576,13 @@ public final class SettingsActivity extends Activity {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
+            if (BluetoothLink.available(this)) {
+                String address = RadioAddress.summary(Kernel.home(this));
+                row(g, getString(R.string.bluetooth_address),
+                        address == null ? getString(R.string.bluetooth_address_none)
+                                : getString(R.string.bluetooth_address_value, address),
+                        v -> RadioAddress.show(this, this::render));
+            }
             boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
                     getString(on ? R.string.settings_audio_effects_on

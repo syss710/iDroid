@@ -28,7 +28,15 @@ iPhone14,7 的 24B156 上，系统设置和 CoreBluetooth 用的是原生 `bluet
 --usb-bluetooth        # 用一只独立授权的 USB 蓝牙适配器
 ```
 
-应用侧由 `BluetoothLink` 负责：`MainActivity` 启动时开一个本地服务线程，并按需申请 `BLUETOOTH_SCAN`/`BLUETOOTH_CONNECT`。Android 会把本机蓝牙地址抹掉，所以要在 `<应用文件目录>/bluetooth-address` 里写一次（`AA:BB:CC:DD:EE:FF` 或 12 位十六进制），内核会把它当成虚拟控制器的地址——这样在 iOS 里配对的设备和在 Android 里配对的是同一个地址。不写就用模型默认地址。
+应用侧由 `BluetoothLink` 负责：`MainActivity` 启动时开一个本地服务线程，并按需申请 `BLUETOOTH_SCAN`/`BLUETOOTH_CONNECT`。Android 会把本机蓝牙地址抹掉，所以要在**设置 → 硬件与权限 → 蓝牙地址**里填一次本机地址（`AA:BB:CC:DD:EE:FF`，或直接写 `<应用文件目录>/bluetooth-address`），内核会把它当成虚拟控制器的地址——这样在 iOS 里配对的设备和在 Android 里配对的是同一个地址。不写就用模型默认地址，重启 iDroid 后生效。
+
+## 配对由这台手机完成
+
+iOS 的 `bluetoothd` 只对**它已经知道密钥的设备**发 `Authentication_Requested`。对一台从没连过的音箱，它只会建链路、查服务，然后放弃——界面上表现为转圈之后「配对不成功」，而链路本身是通的。
+
+所以配对必须发生在这台手机的网络栈里：经典链路一建立且设备未绑定时，`Radio` 直接 `createBond()`，配对框由 Android 弹出、密钥留在 Android。链路一旦处于已绑定状态，控制器就把自己的虚拟密钥交给 iOS（`Link Key Notification` 加 `Encryption Change`），这才是 iOS 记录「已配对」的依据。
+
+实测（JBL Go 3）：第一次点击 iOS 弹出的是 Android 的配对框；Android 配对完成后密钥尚未能交接（绑定还在进行中，`bond state=11`）；第二次点击时链路一建立就命中已绑定，`bt-radio BR platform bond type=4` 出现，iOS 里随即显示已连接。
 
 ## 验证
 
