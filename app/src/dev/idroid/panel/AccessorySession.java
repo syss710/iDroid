@@ -132,9 +132,15 @@ final class AccessorySession implements AccessoryNetwork.Listener, AccessoryDisc
         dialog.show();
     }
 
+    // Joining another network while the phone is on one needs a radio that keeps both. With
+    // no Wi-Fi at all the request is the only way in, and the system takes it.
     private static boolean canAskHotspot(Activity activity) {
         android.net.wifi.WifiManager wifi = activity.getSystemService(android.net.wifi.WifiManager.class);
-        return wifi != null && wifi.isStaConcurrencyForLocalOnlyConnectionsSupported();
+        if (wifi == null) return false;
+        if (wifi.isStaConcurrencyForLocalOnlyConnectionsSupported()) return true;
+        android.net.ConnectivityManager cm =
+                activity.getSystemService(android.net.ConnectivityManager.class);
+        return cm != null && connectedNetwork(activity, cm) == null;
     }
 
     private static Network connectedNetwork(Activity activity, android.net.ConnectivityManager cm) {
