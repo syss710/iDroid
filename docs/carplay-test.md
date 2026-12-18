@@ -1,0 +1,129 @@
+# 无线 CarPlay 测试流程
+
+这份文档是给"手上没有车机、用另一台 Android 手机当车机/显示端"的人准备的。按顺序做，每一步都写了**成功的判据**和**失败时看哪里**。
+
+前景说明：连接层（蓝牙配对、iAP2、车机热点加入、Bonjour 发现、端点收紧）已经在本分支完成并有测试；**画面与声音还没有**——视频编码链尚未移植（见文末）。所以现在用显示端测试，预期结果是"能发现、能建链，但显示端收不到画面"。
+
+## 0. 你要准备的东西
+
+| 角色 | 需要 |
+| --- | --- |
+| 手机（跑 iDroid） | Xiaomi 15 Pro 或同类，Android 14 以上；已装本分支的 fork 包 |
+| 显示端 | 另一台 Android 手机，跑一个 AirPlay 接收端应用（或 WinPlay 这类接收端） |
+| 网络 | 两台机器在同一个能互通的局域网上；由其中一台开热点，另一台加入 |
+| 工具 | `adb`（看日志）；可选 `python3`（预览编码前画面） |
+
+Android 14 是硬要求：`NsdManager.discoverServices(TYPE, PROTOCOL_DNS_SD, network, …)` 这个带 `Network` 的重载从 14 才有。
+
+## 1. 装包
+
+```sh
+export JAVA_HOME=$HOME/idroid-toolchain/jdk17
+export ANDROID_HOME=$HOME/idroid-toolchain/sdk
+export ANDROID_NDK=$HOME/idroid-toolchain/android-ndk-r29
+export PATH=$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$HOME/idroid-toolchain/go126/bin:$PATH
+export GOPROXY=https://goproxy.cn,direct GOSUMDB=off
+
+sh scripts/build.sh                       # 内核
+sh scripts/build-fwprep.sh                # fwprep（两个守护进程 + 屏幕编码适配器都在这里）
+sh scripts/guest-payloads-from-apk.sh ~/idroid-toolchain/ref/official.apk
+VERSION_CODE=<比已装的大> VERSION_NAME=0.10-cp2 IDROID_APP_ID=dev.idroid.panel.fork sh scripts/build-apk.sh
+adb install -r build/apk/idroid.apk
+```
+
+判据：`dumpsys package dev.idroid.panel.fork | grep versionCode` 是新号码。
+
+**首次启动必须让 fwprep 重新裁剪固件**，否则 `caraccessoryd`/`carkitd` 仍是禁用状态，设置里的 CarPlay 页什么都不显示。装在手机上的数据卷要重跑一次准备：
+
+```sh
+adb shell am force-stop dev.idroid.panel.fork
+# 打开 iDroid，按首次引导让它重新准备数据；或在应用内清缓存后重进
+```
+
+判据（任一条成立即说明裁剪生效）：
+
+```sh
+adb shell run-as dev.idroid.panel.fork grep -c caraccessoryd files/root/System/Library/xpc/launchd.plist
+adb shell run-as dev.idroid.panel.fork cat files/root/private/var/db/com.apple.xpc.launchd/disabled.plist | strings | grep car
+```
+第二条应该**没有**输出（两个标签都已从禁用表移除）。
+
+## 2. 起蓝牙
+
+在 iDroid 设置里，**硬件与权限 → 蓝牙地址**填这台手机的真实蓝牙地址（`设置 → 关于手机 → 全部参数 → 蓝牙地址`），然后重启 iDroid。
+
+判据：iOS 内「设置 → 蓝牙」能列出附近设备。之前那条链已验证过：能配对、能回连、音频走面板。
+
+## 3. 让显示端出现
+
+在显示端那台 Android 手机上：
+
+1. 开热点，或用它与手机共同加入的同一个局域网；
+2. 打开 AirPlay 接收端应用，让它开始广播。
+
+判据：在**装有 iDroid 的手机**上，用别的方式确认能看见它——例如
+
+```sh
+adb shell cmd mdns services          # 需要系统支持；没有就看显示端自己的界面
+```
+
+接收端应用自己的界面通常会显示"已就绪/等待连接"以及它广播的服务名。
+
+## 4. 让 iOS 加入那张网
+
+正常路径（模拟车机）：**iOS 侧发起**。iOS 的 `wifid` 把 SSID 与口令写给内核，内核转给 App，App 用 `WifiNetworkSpecifier` 以"仅本机使用"的方式加入——手机的上网流量仍走原来的默认网络。
+
+没有车机时用设置页手动触发同样的链路：
+
+**设置 → 硬件与权限 → 车机 Wi‑Fi** → 选择网络
+
+- 手机已经在显示端那张网里 → 选「使用已连接的 Wi‑Fi」；
+- 不在 → 选「另连车机热点」，填 SSID 与 WPA2 口令。
+
+判据（三条都要）：
+
+```sh
+adb shell run-as dev.idroid.panel.fork ls -l files/accessory-route
+adb shell run-as dev.idroid.panel.fork wc -l files/ikernel.log
+```
+
+1. `files/accessory-route` 存在，63 字节；
+2. 内核日志里出现该网络上的 AirPlay 候选：`adb shell run-as dev.idroid.panel.fork tail -n 40 files/ikernel.log`，应当有 `accessory` / `airplay` 相关行；
+3. 界面上列出候选后**点选你要的那一个**（普通电脑、音箱也会出现在同网段的列表里）。
+
+点选后 `AccessoryRoute` 把这个端点写进 `files/accessory-route`。此后客体连这个地址时，内核在 `connect` 之前把 socket 交给 App，由 `Network.bindSocket` 绑到那张网，绑定成功才放行。
+
+## 5. 现在能看到什么
+
+| 阶段 | 预期 |
+| --- | --- |
+| iOS 内 Wi‑Fi 状态 | 显示已连到车机那张网（`Settings → Wi-Fi` 的当前网络名称即显示端热点名） |
+| CarPlay 车载页 | 「通用 → CarPlay 车载」不再空白；能否列出会话取决于 `carkitd` 是否已被拉起 |
+| 显示端 | 连接建立（TCP 可达），**但没有画面** |
+
+判断"连接层通了"的关键证据是第 4 步的三条判据都成立，并且：
+
+```sh
+adb shell run-as dev.idroid.panel.fork grep -E "accessory|carplay|airplay" files/ikernel.log | tail -20
+```
+
+## 6. 出问题时看哪里
+
+| 现象 | 先查 |
+| --- | --- |
+| 设置里没有「车机 Wi‑Fi」这一行 | Android 低于 14；或 `Build.VERSION.SDK_INT >= 34` 的判断没过 |
+| 选网络后一直"正在检查" | 没授予「附近的设备」；或车机热点是有互联网能力的热点（本实现按"仅本机"申请） |
+| 列表为空 | 显示端没广播 `_airplay._tcp`；或显示端与手机不在同一网段；或 Android 14 以下 |
+| 点选后 `accessory-route` 没生成 | 该端点不在链路网段上（`AccessoryRoute.onLink` 会拒） |
+| iOS 里 Wi‑Fi 显示的还是手机原来那张网 | App 没有持有车机 Network（`AccessoryJoin.linkOf()` 为 null）；看 `adb logcat -s iDroidBLE` |
+| CarPlay 页仍然空白 | 固件没重新裁剪，见第 1 步判据 |
+
+## 7. 还没做的：画面与音频
+
+显示端要出画面，还差三段，全部在 `bt/carplay` 之后的工作里：
+
+1. **副屏渲染**：客体把 CarPlay 界面渲染到 display 1，需要 `gpu/patches/reims-vgpu/0024`、`0025` 两个补丁重编 `libreims_vgpu.so`（`scripts/build-gpu.sh lib host`，Linux 可编）。
+2. **硬件编码**：客体的 `VTCompressionSession` 经 `kernel/vt_bridge.h` → `app/hw_avc.cpp` → Android `MediaCodec`。屏幕编码适配器（`guest/screen/vt_bridge.c`）已经打进固件缓存，缺的是宿主这一侧的客户端与服务。
+3. **回传给车机**：编码后的帧由 iOS 自己的 `airplayd` 发给显示端——这一段是 iOS 原生行为，不需要我们再写，但需要前两段先成立。
+
+在这三段完成前，用显示端测试只会在第 5 步停住：连得上，但没有画面。
