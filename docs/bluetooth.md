@@ -84,7 +84,28 @@ Android 返回已发现配件的 Wireless iAP [服务 UUID](https://wiomoc.de/mi
 
 A2DP 走 `Avdtp` + `MediaSink`：只有对应设备是 Android 当前立体声输出时才解码播放，解码器是 BlueZ 的 SBC（`libidroidsbc.so`）。`AudioNexus`（`bluetooth_nexus.h`）只向 `bluetoothd` 提供本进程的通道注册与空闲环映射，没有实现与 coreaudiod 的跨进程 Skywalk 数据交换。
 
+**同一个音箱有两条路，只能走一条。** iOS 的「iPhone 扬声器」把音频交给面板通道，Android 再用自己的 A2DP 送给音箱——这条路已经实测出声。iOS 的「音箱」输出则要求虚拟控制器再走一遍 A2DP：解码 SBC 后塞回 Android 的同一只音箱。这只音箱的物理 A2DP 链路已经在 Android 手里，第二条逻辑链路会和它争用同一个出口，实测无声（AVDTP 能协商到 Open，媒体通道没有数据）。因此离开 CarPlay 场景时，**建议不要对外宣告 A2DP 能力**，让音频统一走面板通道；`Avdtp.configure()` 的 joint stereo 修正是为这条路留的备选，不影响不宣告时的行为。
+
+### 与 CarPlay 的关系
+
+CarPlay 的音频**不经过面板通道**，因此不存在上面这个争用问题。真实车机的音频由 `carkitd` 经 ACC 专用通路直达 USB/Wi‑Fi 接口，既不碰 `Avdtp`/`MediaSink`，也不碰 Android 的 `AudioTrack`。两部分因此互不干扰：普通蓝牙设备（音箱、耳机）走面板 → Android A2DP；CarPlay 车机走 ACC → 车机硬件。CarPlay 本身（`accessory_route.*`、`rapportd`/`accessoryd`/`carkitd`、`CarPlayPhone`）尚未在本分支移植。
+
 构建前把 BlueZ [sbc-2.1](https://www.kernel.org/pub/linux/bluetooth/sbc-2.1.tar.xz) 解压到 `work/bt/sbc-2.1`（SHA256 `426633cabd7c798236443516dfa8335b47e004b0ef37ff107e0c7ead3299fcc2`），`scripts/build-apk.sh` 会调用 `scripts/build-bluetooth-sbc.sh` 编译它并附带许可文件。没有这份源码时构建会明确报错，不会静默跳过。
+
+## 实测状态
+
+在 Xiaomi 15 Pro 上对 JBL Go 3 验证过：
+
+| 项 | 状态 |
+| --- | --- |
+| 设置页列出附近设备 | ✅ |
+| 配对（Android 弹框，二次点击后 iOS 连上） | ✅ |
+| iOS 重启后配对状态保留 | ✅ |
+| 音箱关机再开，Android 回连后 iOS 点一下即连 | ✅ |
+| 音频：「iPhone 扬声器」输出从音箱出声 | ✅ |
+| 音频：iOS 直接选音箱输出 | ❌ 两条路争用同一出口，见上 |
+| 麦克风 | ❌ 需先在设置里打开「麦克风输入」并授予录音权限 |
+| 通话 / HFP、入耳检测、电量、降噪、空间音频 | 未验证 |
 
 ## 已知限制
 
