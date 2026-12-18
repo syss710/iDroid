@@ -553,6 +553,9 @@ var macCoreDaemons = map[string]bool{
 	"com.apple.lsd":                            true,
 	"com.apple.iconservices.iconservicesagent": true,
 	"com.apple.iconservices.iconservicesd":     true,
+	// Wi-Fi status comes from the host bridge; airportd starts on the IO80211Controller
+	// match and publishes CoreWLAN's state.
+	"com.apple.airportd": true,
 }
 
 // Jobs cut from boot. The Apple Intelligence services System Settings.app waits for from
@@ -562,6 +565,11 @@ var macCoreDaemons = map[string]bool{
 // so cutting them out hangs the pane ("SWIFT TASK CONTINUATION MISUSE: performSetup()
 // leaked its continuation"). Absent here they stay in the cache without RunAtLoad/
 // KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
+// airportd is kept by macCoreDaemons above so the Mac Wi-Fi host bridge can
+// publish the Android network as an IO80211 controller.
+// Keep softwareupdated on demand as well. With only mobile.softwareupdated,
+// Safari repeatedly fails to connect to com.apple.softwareupdated and logs
+// each failed scan to install.log even while showing a static local page.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
@@ -659,29 +667,31 @@ var macCoreAgents = map[string]bool{
 	"com.apple.SystemUIServer.agent":                       true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
-	"com.apple.notificationcenterui":                       true,
-	"com.apple.notificationcenterui.agent":                 true,
-	"com.apple.UserEventAgent-Aqua":                        true,
-	"com.apple.UserEventAgent-LoginWindow":                 true,
-	"com.apple.cfprefsd.xpc.agent":                         true,
-	"com.apple.distnoted.xpc.agent":                        true,
-	"com.apple.pboard":                                     true,
-	"com.apple.fontd":                                      true,
-	"com.apple.fontd.useragent":                            true,
-	"com.apple.iconservices.iconservicesagent":             true,
-	"com.apple.imklaunchagent":                             true,
-	"com.apple.TextInputMenuAgent":                         true,
-	"com.apple.TextInputSwitcher":                          true,
-	"com.apple.talagent":                                   true,
-	"com.apple.coreservices.uiagent":                       true,
-	"com.apple.coreservices.sharedfilelistd":               true,
-	"com.apple.lsd":                                        true,
-	"com.apple.tccd":                                       true,
-	"com.apple.trustd.agent":                               true,
-	"com.apple.secinitd":                                   true,
-	"com.apple.CoreAuthentication.agent":                   true,
-	"com.apple.wallpaper":                                  true,
-	"com.apple.wallpaper.agent":                            true,
+	// Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
+	"com.apple.wifi.WiFiAgent":                 true,
+	"com.apple.notificationcenterui":           true,
+	"com.apple.notificationcenterui.agent":     true,
+	"com.apple.UserEventAgent-Aqua":            true,
+	"com.apple.UserEventAgent-LoginWindow":     true,
+	"com.apple.cfprefsd.xpc.agent":             true,
+	"com.apple.distnoted.xpc.agent":            true,
+	"com.apple.pboard":                         true,
+	"com.apple.fontd":                          true,
+	"com.apple.fontd.useragent":                true,
+	"com.apple.iconservices.iconservicesagent": true,
+	"com.apple.imklaunchagent":                 true,
+	"com.apple.TextInputMenuAgent":             true,
+	"com.apple.TextInputSwitcher":              true,
+	"com.apple.talagent":                       true,
+	"com.apple.coreservices.uiagent":           true,
+	"com.apple.coreservices.sharedfilelistd":   true,
+	"com.apple.lsd":                            true,
+	"com.apple.tccd":                           true,
+	"com.apple.trustd.agent":                   true,
+	"com.apple.secinitd":                       true,
+	"com.apple.CoreAuthentication.agent":       true,
+	"com.apple.wallpaper":                      true,
+	"com.apple.wallpaper.agent":                true,
 	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
 	// stay blank white cards. Keep its original event triggers as well.
 	"com.apple.chronod": true,
@@ -789,7 +799,22 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-7\n"
+const macLaunchdPruneVersion = "mac-13\n"
+
+// enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
+// feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
+// out, the right-side menu bar falls back to a partially working host, and third-party
+// AppKit NSStatusItem scenes never appear.  New roots are seeded in prepareMacOSData;
+// existing roots get the same state when the prune version advances.
+func enableMacMenuBarHost(root string) error {
+	dir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeXMLPlist(filepath.Join(dir, "MenuBar.plist"), map[string]any{
+		"MenuBarQFA": map[string]any{"Enabled": true},
+	})
+}
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
