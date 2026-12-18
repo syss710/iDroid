@@ -146,15 +146,63 @@ func TestDNSJob(t *testing.T) {
 		jobs := doc["LaunchDaemons"].(map[string]any)
 		services := jobs[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any)
 		job, ok := jobs[dnsJobKey].(map[string]any)
-		if ok != installed || services[control] != true || (services[service] == true) == installed {
+		if ok != installed || services[control] != true || services[service] != true {
 			t.Fatalf("installed=%t: DNS job %#v, mDNS services %#v", installed, job, services)
 		}
-		if installed && job["MachServices"].(map[string]any)[service] != true {
-			t.Fatal("bridge did not claim DNS-SD")
+		// The bridge answers name lookups only, so it must not own the service that also
+		// answers service browsing: mDNSResponder keeps it.
+		if installed && job["MachServices"] != nil {
+			t.Fatalf("bridge claimed a Mach service: %#v", job)
 		}
 		if installed && (job["RunAtLoad"] != true || job["KeepAlive"] != true) {
 			t.Fatalf("bridge does not start with the system: %#v", job)
 		}
+	}
+}
+
+// A root prepared when the DNS bridge took com.apple.dnssd.service over gets it back, so that
+// service browsing (screen mirroring, CarPlay) finds the daemon that implements it.
+func TestDNSJobGivesServiceBack(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	for _, file := range []string{cache, filepath.Join(root, "usr/libexec/idroid-dns")} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const service = "com.apple.dnssd.service"
+	old := map[string]any{
+		"Label":        "dev.idroid.dns",
+		"MachServices": map[string]any{service: true},
+		"RunAtLoad":    true,
+		"KeepAlive":    true,
+	}
+	mdns := map[string]any{"MachServices": map[string]any{"com.apple.mDNSResponder.control": true}}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		mdnsJobKey: mdns, dnsJobKey: old,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "usr/libexec/idroid-dns"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	jobs := doc["LaunchDaemons"].(map[string]any)
+	if services := jobs[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any); services[service] != true {
+		t.Fatalf("mDNSResponder did not get com.apple.dnssd.service back: %#v", services)
+	}
+	if job := jobs[dnsJobKey].(map[string]any); job == nil || job["MachServices"] != nil {
+		t.Fatalf("bridge still claims a Mach service: %#v", job)
 	}
 }
 

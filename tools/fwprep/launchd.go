@@ -735,7 +735,9 @@ func locationJob() map[string]any {
 }
 
 // Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+// v2: the DNS bridge no longer claims com.apple.dnssd.service, which has to reach mDNSResponder
+// in a root an earlier run stamped (see ownJobs).
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
@@ -798,8 +800,7 @@ func ensureOwnJobs(root string) error {
 }
 
 // ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
-// stand-in where its binary is (and mDNSResponder then gives up its service). Says whether
-// anything changed.
+// stand-in where its binary is. Says whether anything changed.
 func ownJobs(root string, lds map[string]any) bool {
 	want := installerJob()
 	changed := !reflect.DeepEqual(lds[installerJobKey], want)
@@ -808,21 +809,27 @@ func ownJobs(root string, lds map[string]any) bool {
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
 	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
-	if err == nil && services != nil {
-		// Started with the system, not by its first DNS-SD request: libc's lookups reach
+	if err == nil {
+		// Started with the system rather than by its first request: libc's lookups reach
 		// mDNSResponder through its own socket, and resolve only once idroid-dns has published
-		// en0's service with its server (guest/dns/idroid-dns.c).
+		// en0's service with its server (guest/dns/idroid-dns.c). It claims no Mach service:
+		// com.apple.dnssd.service answers name lookups but not service browsing, so keeping it
+		// is what leaves the control centre's "screen mirroring" with nothing to browse and
+		// leaves CarPlay without the receiver's _airplay record. It stays mDNSResponder's.
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
 			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
 			"UserName":         "mobile",
-			"MachServices":     map[string]any{service: true},
 			"RunAtLoad":        true,
 			"KeepAlive":        true,
 		}
-		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
-		delete(services, service)
+		changed = changed || !reflect.DeepEqual(lds[dnsJobKey], job)
 		lds[dnsJobKey] = job
+		// A root prepared when the bridge did take the service over gets it back.
+		if services != nil && services[service] == nil {
+			services[service] = true
+			changed = true
+		}
 	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
