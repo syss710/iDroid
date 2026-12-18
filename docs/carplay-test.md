@@ -208,10 +208,21 @@ adb shell run-as dev.idroid.panel.fork cat files/root/System/Library/xpc/launchd
 
 ### 第三层：收到了应答，界面仍然空着
 
-现在的事实是：`mDNSResponder` 发出浏览查询、收到含 `_airplay._tcp` 的应答（945 字节），但控制中心的「屏幕镜像」仍停在「正在加载…」。也就是说卡在**应答之后**——浏览结果没有送到消费者，或消费者拿到了却丢弃。下一步要查的是：
+现在的事实是：`mDNSResponder` 发出浏览查询、收到含 `_airplay._tcp` 的应答（945 字节），但控制中心的「屏幕镜像」仍停在「正在加载…」。也就是说卡在**应答之后**——浏览结果没有送到消费者，或消费者拿到了却丢弃。
 
-- 客体 `mDNSResponder` 从 `recvmsg` 拿到的辅助数据（`IP_RECVDSTADDR` / `IP_RECVIF` / 时间戳）是否正确：它用这些判断包来自哪张网卡，错了会把包丢掉
-- `sharingd` / AirPlay 发现侧有没有报错（`--log missing` 下未实现的选择子）
+辅助数据这一环已经查完，**是对的**。给每个 socket 加一次首包日志（`control_to_guest` 的出口）可以看到客体的 mDNS socket 要什么、拿到什么：
+
+```
+cmsg out fd=7 mask=0x6 v4=0x6 dst=224.0.0.251 if=4 bytes=64 room=1024
+cmsg out fd=8 mask=0x28 v4=0x0 dst=0.0.0.0 if=0 bytes=48 room=1024
+```
+
+- `fd=7` 是 IPv4 那个，掩码 `0x6` = 要 `IP_RECVDSTADDR` 和 `IP_RECVIF` 两项
+- 目的地址 `224.0.0.251`（mDNS 组播组）、接口 `4`（客体的 `en0`）都正确
+- 控制缓冲 1024 字节只用了 64，不存在截断
+- **它没要时间戳**（掩码没有 `SO_TIMESTAMP` 那一位），所以时间戳不是这里的原因。不过 `SO_TIMESTAMP` 原先只被"接受"、从不产生记录，这个坑已经补上（见 `net: answer SO_TIMESTAMP`）
+
+剩下的范围：`mDNSResponder` 内部的浏览回调，或消费方（`sharingd` / AirPlay 发现）。查它需要让 `mDNSResponder` 自己开口：`com.apple.mDNSResponder.plist` 加 `-debug` 与 `StandardErrorPath`，然后读它的日志。
 
 ### 第四层：FairPlay，还没碰到
 
