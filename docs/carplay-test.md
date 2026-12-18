@@ -175,31 +175,44 @@ elapsedMs=4010
 
 ## 9. 屏幕镜像为什么一直转圈
 
-控制中心点「屏幕镜像」只会显示「正在加载…」，列表里什么都没有。查下来是两层问题叠在 Bonjour 上，另有第三层在后面等着。
+控制中心点「屏幕镜像」只会显示「正在加载…」，列表里什么都没有。查下来 Bonjour 第一个环节确实坏了（已修），后面还压着两处，其中第二处曾经被误判成丢包。
 
 ### 第一层：Bonjour 的服务被 DNS 桥拿走了
 
 `tools/fwprep/launchd.go` 的 `ownJobs` 让 `idroid-dns` 接管 `com.apple.dnssd.service`（为让 libc 的 `getaddrinfo` 走 Android 的解析器，issue #210）。但 `idroid-dns` 只实现了**名称解析**，没有实现**服务浏览**：控制中心要浏览 `_airplay._tcp` 时连的是它，拿不到结果，于是一直转圈。
 
-判据是把服务还给 `mDNSResponder` 之后立刻出现 `_airplay`/`_raop` 查询，在那之前一条都没有。缓存里的归属这样看：
+修法不是停掉 `dev.idroid.dns`（那样 iOS 会拿不到上游 DNS 服务器，`preferences.plist` 里是空的），而是让它继续随系统启动、继续发布 en0 的解析器，**只是不再声明这个 Mach 服务**：`com.apple.dnssd.service` 回到 `mDNSResponder`。判据是改完之后立刻出现 `_airplay`/`_raop` 查询，在那之前一条都没有。缓存里的归属这样看：
 
 ```sh
-adb shell run-as dev.idroid.panel.fork cat \
-  files/root/System/Library/xpc/launchd.plist | strings | grep -c com.apple.dnssd.service
+adb shell run-as dev.idroid.panel.fork cat files/root/System/Library/xpc/launchd.plist \
+  > /tmp/launchd.plist   # 再用 plistlib 看两个 job 的 MachServices
 ```
 
-mDNSResponder 的 job 在 `/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist`；它只留 `com.apple.mDNSResponder.control` 和 `.log_utility` 时，Bonjour 就没有主人了。**注意**：直接停掉 `dev.idroid.dns` 会让 iOS 拿不到上游 DNS 服务器（`preferences.plist` 里是空的），要一起处理。
+`com.apple.mDNSResponder.plist` 里应当有 `com.apple.mDNSResponder.control`、`.log_utility` 和 `com.apple.dnssd.service` 三项；`dev.idroid.dns` 只有 `Label`/`ProgramArguments`/`RunAtLoad`/`KeepAlive`。
 
-### 第二层：大响应包收不到
+本次改动同时把 `ownJobsStampVersion` 提到 `own-v2`：`ensureOwnJobs` 在 stamp 一致时直接跳过，不提高版本号，已经准备好的固件根不会重写，服务仍旧留在 DNS 桥手里。
 
-服务归还后查询能发出去，Mac 也回了：`_airplay._tcp` 的响应 665 字节，`_raop` 是 433 字节。而 iOS 只收到 **433**，**665 一次都没到**。已经排除的：
+### 第二层：曾经以为的"大响应包收不到"——不成立
 
-- 组播加入是对的：`gif 4 → hif 23`，`ip link` 里 wlan0 就是 23
-- bind 也是对的：`/proc/net/udp` 里 app 的 uid 有 `0.0.0.0:14E9`
-- 同一个查询，Android 侧另开的监听 socket 能收到 665
+一开始的证据是：`_airplay._tcp` 的应答 665 字节、`_raop` 433 字节，而客体的 socket 尺寸分布里最大只有 433，于是判定"接收路径丢大包"。**这个结论是错的**，错在两点：
 
-所以丢在 `kernel/bsd_net.cpp` 接收路径（`socket_message` 的 `recvmsg`）上，并且与包大小相关。排查时用的两个日志点在提交前已撤掉，需要时按同样位置加回。
+1. 日志只加在 `socket_message`（`recvmsg`）上。客体的接收改走 `recvfrom` 或 `read` 时一条都不会出现。三条路径都要覆盖：`kernel/bsd_net.cpp` 的 `recvmsg` 与 `recvfrom`，以及 `kernel/bsd.cpp` 里 `B_read` 对 socket 的直接 `read`。
+2. 只看尺寸分布无法区分"没收到"和"没发"。
 
-### 第三层：FairPlay，还没碰到
+重做一次完整测量（三条路径都记，且用 `cap.c` 在客体外旁听同一时刻的线上流量）之后的事实：
 
-前两层修好也只是"能发现"。AirPlay 会话要加密，iOS 作为发送端需要 FairPlay/MFi 硬件，iDroid 没有 SEP：日志里反复出现的 `com_apple_driver_FairPlayIOKit` 查找全部返回 0。CarPlay 的视频流走同一套加密，所以这一层同样适用——这也是"投屏到 Mac"和"CarPlay 出画面"共同的上限。
+- 客体收到了 **945 字节**的应答（`_airplay._tcp` 那份，比当初的 665 还大），以及 433、336、212——**大包收发正常**
+- iOS 确实在点「屏幕镜像」时发出了 `_airplay._tcp.local`、`_airplay-bds._tcp.local`、`_raop` 的查询，**且没有置 QU 位**（DNS 问题类的最高位），所以应答是组播，所有加入组的 socket 都能收到
+
+顺带一个真结论备用：查询**置了 QU 位**时，应答变成到 `5353` 的单播，而 Linux 在多个 socket 绑同一端口时只投给其中一个。实测两个 socket（`SO_REUSEADDR` 与 `SO_REUSEPORT` 各一个）只有一个收到。手机上 `5353` 被多个 uid 绑着（system 1000、1020、10132、app），这张彩票每次都一样，客体不中。真遇到"只有部分应答能收到"时先查这里，别再怀疑包大小。
+
+### 第三层：收到了应答，界面仍然空着
+
+现在的事实是：`mDNSResponder` 发出浏览查询、收到含 `_airplay._tcp` 的应答（945 字节），但控制中心的「屏幕镜像」仍停在「正在加载…」。也就是说卡在**应答之后**——浏览结果没有送到消费者，或消费者拿到了却丢弃。下一步要查的是：
+
+- 客体 `mDNSResponder` 从 `recvmsg` 拿到的辅助数据（`IP_RECVDSTADDR` / `IP_RECVIF` / 时间戳）是否正确：它用这些判断包来自哪张网卡，错了会把包丢掉
+- `sharingd` / AirPlay 发现侧有没有报错（`--log missing` 下未实现的选择子）
+
+### 第四层：FairPlay，还没碰到
+
+发现修好也只是"能列出设备"。AirPlay 会话要加密，iOS 作为发送端需要 FairPlay/MFi 硬件，iDroid 没有 SEP：日志里反复出现的 `com_apple_driver_FairPlayIOKit` 查找全部返回 0。CarPlay 的视频流走同一套加密，所以这一层同样适用——这也是"投屏到 Mac"和"CarPlay 出画面"共同的上限。
