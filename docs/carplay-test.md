@@ -43,7 +43,7 @@ adb install -r build/apk/idroid.apk
 adb shell run-as dev.idroid.panel.fork cat files/root/System/Library/Caches/idroid/cache-patches.version
 adb shell run-as dev.idroid.panel.fork cat files/root/private/var/db/com.apple.xpc.launchd/disabled.plist | strings | grep car
 ```
-第一条应是 `phone-11`（本版带入适配器补丁）。第二条用**精确标签**查，应为 `0`：
+第一条应是 `phone-12`（本版带入适配器补丁与它的关键帧修正）。第二条用**精确标签**查，应为 `0`：
 
 ```sh
 R=files/root

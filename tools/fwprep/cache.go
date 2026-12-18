@@ -77,6 +77,8 @@ func adrpAdd(pc uint64, r uint32, addr uint64) (uint32, uint32) {
 // instructions without having them here). New ones go here; `fwprep cache -patch-only` adds them to
 // a prepared cache.
 // Guard the whole instruction range without embedding firmware excerpts.
+// The screen adapter's bytes change when its code does, so every adapter an earlier app
+// wrote stays listed here: a root prepared then must still take the newer one.
 var screenPatchDigests = map[uint64][]string{
 	0x19746F2F4: {"33db5cbb09656988e94e956aa7677cd178c424e4f66dbeb2a53a9a4178711273"},
 	0x19746F450: {"f22963d27f3e5e24710c0ae930d390993707501b391e6a83fa4a9d31ee9ede98"},
@@ -89,6 +91,7 @@ var screenPatchDigests = map[uint64][]string{
 		"ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7", // clean padding
 		"2a269742ab5b16c7506ed147cdcbffc688b2b79531097d93beee4f619ed158a9", // screen v3
 		"0b15a7d47caf6371b6aa88dec2d0cecdd4bf01bbd24cf653b4f642a123932c74", // screen v4
+		"a7f69d0a9982d3f1f400f28b98d102cb43861783a6f29a26761abd2e74c3b397", // screen v11
 	},
 }
 
