@@ -1409,6 +1409,129 @@ func TestSearchdAndRapportdReenabled(t *testing.T) {
 	}
 }
 
+// CarPlay needs CarKit: carkitd holds the session state behind Settings' CarPlay 车载 list and
+// the transport that carries iAP2 to a head unit, caraccessoryd answers the accessory-side
+// services it looks up. Both stay on demand on iOS and are dropped from a watch's
+// launchd.plist, which has no head unit to describe.
+func TestCarPlayDaemonsReenabled(t *testing.T) {
+	labels := []string{"com.apple.caraccessoryd", "com.apple.carkitd"}
+
+	disabledSet := make(map[string]bool, len(launchdDisabledLabels))
+	for _, l := range launchdDisabledLabels {
+		disabledSet[l] = true
+	}
+	reenabledSet := make(map[string]bool, len(launchdReenabledLabels))
+	for _, l := range launchdReenabledLabels {
+		reenabledSet[l] = true
+	}
+	for _, label := range labels {
+		if disabledSet[label] {
+			t.Errorf("%s is still in launchdDisabledLabels", label)
+		}
+		if !reenabledSet[label] {
+			t.Errorf("%s is missing from launchdReenabledLabels", label)
+		}
+	}
+
+	// An existing iOS root clears them from disabled.plist during disableDaemons.
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{
+		"com.apple.caraccessoryd": true,
+		"com.apple.carkitd":       true,
+		"com.example.kept":        true,
+	}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range labels {
+		if _, off := disabled[label]; off {
+			t.Errorf("%s still in disabled.plist after disableDaemons", label)
+		}
+	}
+	if disabled["com.example.kept"] != true {
+		t.Error("unrelated disabled override was lost")
+	}
+
+	// A watch keeps both disabled.
+	watchDB := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := disableDaemons(watchDB, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(filepath.Join(watchDB, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var watchDisabled map[string]any
+	if _, err := plist.Unmarshal(raw, &watchDisabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range labels {
+		if watchDisabled[label] != true {
+			t.Errorf("%s not kept disabled on watchOS", label)
+		}
+	}
+
+	// On iOS their Mach services stay and every event that would start them at boot goes.
+	const carkitKey = "/System/Library/LaunchDaemons/com.apple.carkitd.plist"
+	doc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			carkitKey: map[string]any{
+				"Label":     "com.apple.carkitd",
+				"RunAtLoad": true,
+				"KeepAlive": true,
+				"LaunchEvents": map[string]any{
+					"com.apple.notifyd.matching": map[string]any{},
+				},
+				"MachServices": map[string]any{"com.apple.carkitd": true},
+			},
+		},
+	}
+	pruneLaunchdDocFor(doc, false)
+	job, ok := doc["LaunchDaemons"].(map[string]any)[carkitKey].(map[string]any)
+	if !ok {
+		t.Fatal("carkitd was removed from an iOS launchd.plist")
+	}
+	for _, key := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, found := job[key]; found {
+			t.Errorf("carkitd keeps %s on iOS", key)
+		}
+	}
+	if job["MachServices"] == nil {
+		t.Error("carkitd lost its Mach service on iOS")
+	}
+
+	// A watch has no CarPlay transport: the job goes entirely.
+	watchDoc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			carkitKey: map[string]any{
+				"Label":        "com.apple.carkitd",
+				"MachServices": map[string]any{"com.apple.carkitd": true},
+			},
+		},
+	}
+	pruneLaunchdDocFor(watchDoc, true)
+	if len(watchDoc["LaunchDaemons"].(map[string]any)) != 0 {
+		t.Errorf("watchOS kept carkitd in launchd.plist: %#v", watchDoc["LaunchDaemons"])
+	}
+}
+
 // lskdd relies on SEP FairPlay and crash-loops without it, so it stays disabled and stripped
 // from launchd.plist so launchd never holds com.apple.lskdd.xpc open.
 func TestLskddDisabled(t *testing.T) {

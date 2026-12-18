@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v29\n"
+const launchdPruneVersion = "p1-2-v30\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -92,7 +92,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.facemetricsd",
 	"com.apple.nearbyd",
 	"com.apple.wirelessinsightsd",
-	"com.apple.caraccessoryd",
 	"com.apple.dockaccessoryd",
 	"com.apple.nfcd",
 
@@ -211,10 +210,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
 
-	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
+	// Continuity / External Accessories / OTA Assets / Telemetry / Indexers.
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
-	"com.apple.carkitd",
 	"com.apple.deviceaccessd",
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
@@ -356,8 +354,15 @@ var accountServiceLabels = []string{
 //	com.apple.accessoryd: CoreAccessories uses its transport server even for virtual
 //	connections, such as an iAP2 GPS receiver. Keep the Mach services on demand without
 //	starting any of the hardware transports at boot.
+//	com.apple.caraccessoryd, com.apple.carkitd: CarKit. carkitd owns the CarPlay session
+//	state behind Settings' 通用 → CarPlay 车载 list and the transport that carries iAP2 to a
+//	head unit; caraccessoryd answers the accessory-side Mach services it asks for. With
+//	both disabled the pane shows no sessions and airplayd cannot hand a started session on.
+//	They start only when asked for, and neither opens a hardware transport at boot.
 var launchdReenabledLabels = append([]string{
 	"com.apple.accessoryd",
+	"com.apple.caraccessoryd",
+	"com.apple.carkitd",
 	"com.apple.biomed",
 	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
@@ -616,6 +621,8 @@ var watchOwnLabels = map[string]bool{
 // registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
 	"com.apple.accessoryd",
+	"com.apple.caraccessoryd",
+	"com.apple.carkitd",
 	"com.apple.biomed",
 	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
