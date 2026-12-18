@@ -39,6 +39,14 @@ final class AccessoryNetwork implements AutoCloseable {
     // Only called on explicit user action. Do not persist the credentials or log framework
     // exceptions: invalid specifiers may include parts of the supplied network configuration.
     void start(String ssid, String password) {
+        start(ssid, password, false);
+    }
+
+    // `required`: the guest was told to use this network by the head unit and there is no
+    // other way to reach it, so it is joined even on a device that cannot keep the phone's own
+    // Wi-Fi alongside it. That is what a wireless session is: the car's access point carries
+    // the phone's Wi-Fi for as long as it runs, and the default network falls back to mobile.
+    void start(String ssid, String password, boolean required) {
         close();
         if (Build.VERSION.SDK_INT < 31 || cm == null || context.getApplicationInfo().targetSdkVersion < 31) {
             listener.lost("车机独立网络需要 Android 12 或更高版本");
@@ -60,7 +68,8 @@ final class AccessoryNetwork implements AutoCloseable {
         }
         try {
             WifiManager wifi = context.getSystemService(WifiManager.class);
-            if (wifi == null || !wifi.isStaConcurrencyForLocalOnlyConnectionsSupported()) {
+            boolean concurrent = wifi != null && wifi.isStaConcurrencyForLocalOnlyConnectionsSupported();
+            if (wifi == null || (!concurrent && !required)) {
                 listener.lost("设备不支持同时连接独立的车机 Wi-Fi");
                 return;
             }
@@ -77,8 +86,10 @@ final class AccessoryNetwork implements AutoCloseable {
                     .build();
             Lease lease = new Lease(cm.getActiveNetwork());
             current = lease;
-            cm.registerDefaultNetworkCallback(lease.monitor, main);
-            lease.monitorRegistered = true;
+            if (concurrent) {
+                cm.registerDefaultNetworkCallback(lease.monitor, main);
+                lease.monitorRegistered = true;
+            }
             cm.requestNetwork(request, lease, main);
             lease.requested = true;
             main.postDelayed(lease.timeout, 90000);

@@ -24,10 +24,41 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 
 #include "path.h"
+#include "log.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
+
+// A socket the app scoped to the accessory's network is the CarPlay conversation itself. What
+// the guest says on it is the only place its side of that conversation appears: the daemons
+// that write it keep their logs in a format this port cannot read. Keep the first bytes.
+inline constexpr size_t kAccessoryFds = 4096;
+inline constexpr unsigned kAccessoryDump = 256;
+inline bool g_accessory_fd[kAccessoryFds];
+inline unsigned g_accessory_sent[kAccessoryFds];
+
+inline void accessory_note_send(int fd, const void* p, size_t n) {
+  if (fd < 0 || fd >= static_cast<int>(kAccessoryFds) || !g_accessory_fd[fd] || !n) return;
+  unsigned seen = g_accessory_sent[fd];
+  if (seen >= kAccessoryDump) return;
+  const auto* bytes = static_cast<const uint8_t*>(p);
+  const size_t take = std::min<size_t>(n, kAccessoryDump - seen);
+  g_accessory_sent[fd] = seen + static_cast<unsigned>(take);
+  static const char digits[] = "0123456789abcdef";
+  char text[3 * 48 + 1] = {};
+  unsigned k = 0;
+  for (size_t i = 0; i < take && i < 48; ++i) {
+    text[k++] = digits[bytes[i] >> 4];
+    text[k++] = digits[bytes[i] & 15];
+  }
+  text[k] = 0;
+  ILOG(kMissing, "accessory send %s fd %d len %zu: %s%s", ::idroid::g_exe_path, fd, n, text,
+       take < n ? "..." : "");
+}
 
 // IDR1: magic, address length, the address padded to 16, the port, the host interface index
 // in network order (0: withdrawn), then the abstract socket's name.
@@ -51,6 +82,18 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   if (family != AF_INET && family != AF_INET6) return true;
   if (route_own_address(destination)) return true;
 
+  // iOS connects non-blocking and asks for the outcome by calling connect() again on the same
+  // socket. That second call must reach the host and answer EISCONN like any other socket:
+  // handing it to the app again would fail - an already connected socket cannot be scoped - and
+  // the client would read that failure as the connection having failed and close it.
+  sockaddr_storage connected{};
+  socklen_t connected_len = sizeof connected;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&connected), &connected_len) == 0) {
+    if (fd >= 0 && fd < static_cast<int>(kAccessoryFds) && g_accessory_fd[fd])
+      ILOG(kMissing, "accessory route: %s fd %d already connected", ::idroid::g_exe_path, fd);
+    return true;
+  }
+
   char file[path::kMax + 32];
   if (snprintf(file, sizeof file, "%s/../accessory-route", path::root()) >=
       static_cast<int>(sizeof file))
@@ -68,7 +111,14 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   const void* address = family == AF_INET ? static_cast<const void*>(&v4.sin_addr) : &v6.sin6_addr;
   const void* port = family == AF_INET ? static_cast<const void*>(&v4.sin_port) : &v6.sin6_port;
   if (record[4] != bytes || memcmp(record + 5, address, bytes) || memcmp(record + 21, port, 2))
+  {
+    // Another endpoint, but this is where a routing mistake would hide: the guest dialling
+    // something the app published a different answer for.
+    ILOG(kMissing, "accessory route: family %d port %u, published port %u", family,
+         ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port),
+         static_cast<unsigned>(record[21] << 8 | record[22]));
     return true;  // another endpoint: not the one the user confirmed
+  }
 
   int type = 0;
   socklen_t type_len = sizeof type;
@@ -78,7 +128,10 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   uint32_t index;
   memcpy(&index, record + 23, sizeof index);
   index = ntohl(index);
-  if (!index) return false;  // withdrawn: the session ended and nothing may reach it
+  if (!index) {  // withdrawn: the session ended and nothing may reach it
+    ILOG(kMissing, "accessory route: withdrawn, connect refused");
+    return false;
+  }
 
   sockaddr_un name{};
   name.sun_family = AF_UNIX;
@@ -124,7 +177,15 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   const uint32_t host_index = htonl(index);
   const int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
   const int unicast = family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF;
-  return !setsockopt(fd, level, unicast, &host_index, sizeof host_index);
+  bool bound = !setsockopt(fd, level, unicast, &host_index, sizeof host_index);
+  if (bound && fd >= 0 && fd < static_cast<int>(kAccessoryFds)) {
+    g_accessory_fd[fd] = true;
+    g_accessory_sent[fd] = 0;
+  }
+  ILOG(kMissing, "accessory route: %s fd %d port %u -> index %u %s", ::idroid::g_exe_path, fd,
+       ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port), index,
+       bound ? "scoped" : "setsockopt failed");
+  return bound;
 }
 
 }  // namespace idroid::trap

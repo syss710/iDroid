@@ -234,6 +234,9 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       public void onDisconnected() {
         releaseMulticast();
         main.removeCallbacks(iapTimeout);
+        // The wireless session rides on this link: with it gone the head unit's network is no
+        // longer the way to anything, and the phone belongs back on its own.
+        main.post(() -> AccessoryJoin.stop("车机蓝牙链路已断开"));
         iapPeer=null;
         early.reset();
         discovery=null;
@@ -288,7 +291,8 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     discovery=new IapSdp(events, channel -> {
       android.util.Log.i("iDroidBLE","Incoming SDP channel="+channel);
       if(channel==0){incoming.disconnect();return;}
-      incomingMux=new IncomingRfcomm(channel,events,bytes -> incoming.write(bytes), incoming::disconnect);
+      incomingMux=new IncomingRfcomm(channel,events,bytes -> incoming.write(bytes),
+          bytes -> AccessoryStart.feed(context,bytes), incoming::disconnect);
       incomingMux.start();
       if(early.size()!=0 && incomingMux!=null) incomingMux.data(early.toByteArray());
       early.reset();

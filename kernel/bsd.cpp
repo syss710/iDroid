@@ -39,6 +39,7 @@
 
 #include "avc.h"
 #include "vt_bridge.h"
+#include "accessory_route.h"
 #include "bsd_aio.h"
 #include "bluetooth.h"
 #include "bluetooth_nexus.h"
@@ -2240,6 +2241,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         t[m] = 0;
         logf("  write fd %d: %s", fd, t);
       }
+      // A socket the app put on the accessory's network carries the CarPlay conversation.
+      if (!dgram && len && vm::range_in_guest(args[0], len))
+        trap::accessory_note_send(fd, buf, len);
       if (dgram) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
@@ -2307,6 +2311,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // EMSGSIZE for too many. Keep writev's count check before either.
       if (count <= 0 || count > 1024)
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
+      if (!dgram && vm::range_in_guest(args[0], static_cast<size_t>(count) * sizeof(iovec)))
+        for (int k = 0; k < count && k < 8; ++k)
+          if (v[k].iov_len && vm::range_in_guest(reinterpret_cast<uint64_t>(v[k].iov_base), v[k].iov_len))
+            trap::accessory_note_send(fd, v[k].iov_base, v[k].iov_len);
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
           char t[600];

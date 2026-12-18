@@ -29,6 +29,8 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private final File home;
     private final String ssid;
     private final byte security;
+    private final InetAddress endpoint;
+    private final int port;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.Executor worker =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -36,21 +38,40 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private LinkProperties link;
     private AccessoryRoute route;
 
-    private AccessoryJoin(Context context, String ssid, boolean open) {
+    private AccessoryJoin(Context context, String ssid, boolean open, InetAddress endpoint, int port) {
         this.home = context.getFilesDir();
         this.ssid = ssid;
         this.security = open ? WifiLink.SEC_OPEN : WifiLink.SEC_WPA2_PSK;
+        this.endpoint = endpoint;
+        this.port = port;
         this.lease = new AccessoryNetwork(context, this);
         this.discovery = new AccessoryDiscovery(context, this);
     }
 
     // The guest asked to join a network. Called on the main thread from WifiLink.
     static void begin(Context context, String ssid, String psk) {
+        start(context, ssid, psk, null, 0);
+    }
+
+    // The head unit named the network and the endpoint on it in one message: join that
+    // network, and publish that endpoint as soon as the link is up.
+    static void begin(Context context, String ssid, String psk, InetAddress endpoint, int port) {
+        start(context, ssid, psk, endpoint, port);
+    }
+
+    private static void start(Context context, String ssid, String psk, InetAddress endpoint, int port) {
         if (context == null || ssid == null || ssid.isEmpty()) return;
+        AccessoryJoin held = current;
+        if (held != null && held.ssid.equals(ssid) && held.port == port &&
+                java.util.Objects.equals(held.endpoint, endpoint))
+            return;  // the same start said twice: leave the session it already holds alone
         stop(null);
-        AccessoryJoin join = new AccessoryJoin(context.getApplicationContext(), ssid, psk == null);
+        AccessoryJoin join =
+                new AccessoryJoin(context.getApplicationContext(), ssid, psk == null, endpoint, port);
         current = join;
-        join.lease.start(ssid, psk == null ? "" : psk);
+        // A network the head unit named is the only way to reach it, so it is joined even where
+        // the phone's own Wi-Fi cannot stay up beside it.
+        join.lease.start(ssid, psk == null ? "" : psk, endpoint != null);
     }
 
     // The network iOS is on while a join is active, or null when Android's own is.
@@ -94,7 +115,30 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         if (current != this) return;
         this.network = network;
         this.link = properties;
+        claim(endpoint, port);
         discovery.start(network);
+    }
+
+    // An endpoint the car named is the one its AirPlay service listens on, so it is published
+    // the moment the link is up: the guest's first connect then already has a route to it.
+    // A link that does not carry it yet falls through to discovery below.
+    private void claim(InetAddress address, int want) {
+        if (address == null || want <= 0 || route != null) return;
+        final Network held = network;
+        final LinkProperties links = link;
+        worker.execute(() -> {
+            AccessoryRoute named;
+            try {
+                named = new AccessoryRoute(home, held, links, address, want);
+            } catch (IOException | RuntimeException e) {
+                Log.i(TAG, "carplay endpoint not on link yet: " + e.getMessage());
+                return;
+            }
+            main.post(() -> {
+                if (current == this && route == null) route = named;
+                else named.close();
+            });
+        });
     }
 
     // The head unit is the only AirPlay receiver on its own access point, so the first one on

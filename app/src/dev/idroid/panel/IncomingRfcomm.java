@@ -16,19 +16,22 @@ final class IncomingRfcomm {
   private State state = State.IDLE;
   private final Queue<byte[]> events;
   private final Consumer<byte[]> write;
+  private final Consumer<byte[]> inbound;
   private final Runnable closed;
   private final int dlci, addr;
   private final ArrayDeque<byte[]> pending = new ArrayDeque<>();
   private boolean configured, acked, creditMode, paused, modemPaused;
   private int peer, mtu = 127, credits, granted, queued, offset;
 
-  IncomingRfcomm(int channel, Queue<byte[]> events, Consumer<byte[]> write, Runnable closed) {
+  IncomingRfcomm(int channel, Queue<byte[]> events, Consumer<byte[]> write,
+                 Consumer<byte[]> inbound, Runnable closed) {
     if (channel < 1 || channel > 30)
       throw new IllegalArgumentException("RFCOMM server channel");
     dlci = channel * 2;
     addr = (dlci << 2) | 3;
     this.events = events;
     this.write = write;
+    this.inbound = inbound;
     this.closed = closed;
   }
 
@@ -285,6 +288,9 @@ final class IncomingRfcomm {
   void data(byte[] bytes) {
     if (state == State.CLOSED || bytes.length == 0)
       return;
+    // What the head unit says on this link is the only place it names its own network and the
+    // AirPlay port on it, so let the panel see the same bytes the guest does.
+    inbound.accept(bytes);
     trace("out", bytes, 0, bytes.length);
     if (bytes.length > 32768 - queued) {
       close();

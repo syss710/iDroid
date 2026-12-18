@@ -4396,6 +4396,21 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         if (!e && !lo_routed(addr) && global_ipv6_unreachable(fd, addr.ptr()))
           e = d::err(ENETUNREACH);
       }
+      // Multicast DNS is how a receiver is found and how its AirPlay keys arrive. What the
+      // guest asks for, and whether it asks at all, decides why a session never starts, so the
+      // question is kept.
+      uint16_t dest_port = 0;
+      if (addr.storage.ss_family == AF_INET)
+        dest_port = ntohs(reinterpret_cast<const sockaddr_in&>(addr.storage).sin_port);
+      else if (addr.storage.ss_family == AF_INET6)
+        dest_port = ntohs(reinterpret_cast<const sockaddr_in6&>(addr.storage).sin6_port);
+      if (!e && a[4] && a[2] && dest_port == 5353 && vm::range_in_guest(a[1], a[2])) {
+        char head[65] = {};
+        const auto* text = static_cast<const uint8_t*>(gp<void>(a[1]));
+        const uint64_t shown = std::min<uint64_t>(a[2], sizeof head - 1);
+        for (uint64_t i = 0; i < shown; ++i) head[i] = (text[i] >= 0x20 && text[i] < 0x7f) ? text[i] : '.';
+        ILOG(kMissing, "mdns send len=%llu: %s", static_cast<unsigned long long>(a[2]), head);
+      }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
         if (a[2] && !vm::range_in_guest(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
@@ -4415,6 +4430,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+      if (!e && !a[4] && a[2] && vm::range_in_guest(a[1], a[2]))
+        accessory_note_send(fd, gp<const void>(a[1]), a[2]);
       auto send = [&] {
         return sendto(fd, gp<void>(a[1]), a[2], sflags, a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
       };
