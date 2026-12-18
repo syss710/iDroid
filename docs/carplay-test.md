@@ -2,7 +2,7 @@
 
 这份文档是给"手上没有车机、用另一台 Android 手机当车机/显示端"的人准备的。按顺序做，每一步都写了**成功的判据**和**失败时看哪里**。
 
-前景说明：连接层（蓝牙配对、iAP2、车机热点加入、Bonjour 发现、端点收紧）已经在本分支完成并有测试；**画面与声音还没有**——视频编码链尚未移植（见文末）。所以现在用显示端测试，预期结果是"能发现、能建链，但显示端收不到画面"。
+现状：连接层（蓝牙配对、iAP2、车机热点加入、Bonjour 发现、端点收紧）已完成并有测试；编码链已接线但**尚未在真实会话里跑过**——这条路径只有出现 CarPlay/AirPlay 会话时才会被触发，所以本次测试同时是它的第一次验证。判据见第 5 节的 `vt:` 日志行。
 
 ## 0. 你要准备的东西
 
@@ -27,7 +27,7 @@ export GOPROXY=https://goproxy.cn,direct GOSUMDB=off
 sh scripts/build.sh                       # 内核
 sh scripts/build-fwprep.sh                # fwprep（两个守护进程 + 屏幕编码适配器都在这里）
 sh scripts/guest-payloads-from-apk.sh ~/idroid-toolchain/ref/official.apk
-VERSION_CODE=<比已装的大> VERSION_NAME=0.10-cp2 IDROID_APP_ID=dev.idroid.panel.fork sh scripts/build-apk.sh
+VERSION_CODE=<比已装的大> VERSION_NAME=0.10-cp5 IDROID_APP_ID=dev.idroid.panel.fork sh scripts/build-apk.sh
 adb install -r build/apk/idroid.apk
 ```
 
@@ -99,9 +99,18 @@ adb shell run-as dev.idroid.panel.fork wc -l files/ikernel.log
 | --- | --- |
 | iOS 内 Wi‑Fi 状态 | 显示已连到车机那张网（`Settings → Wi-Fi` 的当前网络名称即显示端热点名） |
 | CarPlay 车载页 | 「通用 → CarPlay 车载」不再空白；能否列出会话取决于 `carkitd` 是否已被拉起 |
-| 显示端 | 连接建立（TCP 可达），**但没有画面** |
+| 显示端 | 连接建立（TCP 可达）。画面取决于编码链是否跑通，见下 |
 
-判断"连接层通了"的关键证据是第 4 步的三条判据都成立，并且：
+判断"连接层通了"的关键证据是第 4 步的三条判据都成立。判断"编码链通了"则看内核日志里是否出现 `vt:` 行（只有真实会话会触发）：
+
+```sh
+adb shell run-as dev.idroid.panel.fork grep -c "vt:" files/ikernel.log
+```
+
+- `0`：编码链没被调用，会话还没起来，或 `airplayd`/`backboardd` 没走到这条路径。
+- 大于 `0`：适配器已把帧交给内核，接着看有没有 `failed` 字样（那表示退回了软件编码）。
+
+再确认编码服务在监听：`adb shell cat /proc/net/unix | grep idroid-avc` 应当有一行。
 
 ```sh
 adb shell run-as dev.idroid.panel.fork grep -E "accessory|carplay|airplay" files/ikernel.log | tail -20
@@ -126,4 +135,4 @@ adb shell run-as dev.idroid.panel.fork grep -E "accessory|carplay|airplay" files
 2. **硬件编码**：客体的 `VTCompressionSession` 经 `kernel/vt_bridge.h` → `app/hw_avc.cpp` → Android `MediaCodec`。这一段已经接上：适配器在固件缓存里，App 侧服务是 `libidroidavc.so`，内核在 `0x7f10` 这个调用上把帧交给它，走的是"读回客体平面 → MediaCodec"这条路。**GPU 快路径**（直接从 GPU 画好的 surface 编码、不做读回）还需要宿主侧的 export/encode 调用，尚未移植，所以 `gpu::carplay_enabled()` 现在返回 `false`。
 3. **回传给车机**：编码后的帧由 iOS 自己的 `airplayd` 发给显示端——这一段是 iOS 原生行为，不需要我们再写，但需要前两段先成立。
 
-在这三段完成前，用显示端测试只会在第 5 步停住：连得上，但没有画面。
+第 1、2 两段已具备，第 3 段是 iOS 自己的事。所以现在的预期是**有可能出画面**，但第一次跑需要看日志确认编码链是否真的被调用。
