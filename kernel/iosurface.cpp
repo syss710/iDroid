@@ -1536,4 +1536,87 @@ void cpu_writes(uint32_t id) {
   word(l, kStSeed)->fetch_add(1);
 }
 
+namespace {
+// The surface whose mapping holds the guest address `y`, with the seed the client locked it
+// under. Both are copied out under the table's lock; nothing is held across the encode.
+bool carplay_lookup(uint64_t y, uint32_t* id, uint64_t* seed) {
+  uint32_t found = 0;
+  {
+    std::lock_guard guard(g_local_lock);
+    for (const auto& m : g_local) {
+      if (y >= m.addr && y - m.addr < m.len) {
+        found = m.id;
+        break;
+      }
+    }
+  }
+  if (!found) return false;
+  Local l;
+  if (!local(found, &l)) return false;
+  *id = found;
+  *seed = word(l, kStSeed)->load();
+  return true;
+}
+
+// The frame the adapter armed: the surface it will lock, and the seed it was armed at.
+struct ScreenScope {
+  bool armed;
+  uint32_t id;
+  uint64_t seed;
+};
+ScreenScope g_screen_scope{};
+std::mutex g_screen_lock;
+}  // namespace
+
+// The GPU surface fast path is not in this tree yet: the host's export and encode calls
+// (gpu::carplay_export, gpu::carplay_encode) are not carried, so no token is ever named and
+// the encoder reads the guest's own planes instead. The scope still arms, or the adapter
+// would fall back to the guest's software encoder and no frame would reach the app at all.
+uint64_t carplay_token(uint64_t y, uint64_t uv, uint64_t y_stride, uint64_t uv_stride) {
+  (void)y;
+  (void)uv;
+  (void)y_stride;
+  (void)uv_stride;
+  return 0;
+}
+
+void carplay_encoded(uint64_t token) { (void)token; }
+
+bool carplay_scope(uint64_t mode) {
+  std::lock_guard guard(g_screen_lock);
+  if (mode == 1) {
+    // Armed without a surface: the Y mapping is not known until the frame itself arrives.
+    g_screen_scope = {true, 0, 0};
+    return true;
+  }
+  // mode 2: the adapter itself read the planes back; anything else asks whether the
+  // snapshot it took is still the picture it meant (there is no snapshot here).
+  g_screen_scope = {};
+  return true;
+}
+
+bool carplay_fallback(uint64_t y) {
+  uint32_t id = 0;
+  uint64_t seed = 0;
+  if (!carplay_lookup(y, &id, &seed)) return false;
+  Local l;
+  if (!local(id, &l)) return false;
+  // A surface the GPU works on in place has nothing to read out of the guest's memory.
+  return !word(l, kStOnGpu)->load();
+}
+
+bool ram_planes(uint64_t y, uint64_t y_bytes, uint64_t uv, uint64_t uv_bytes, int* fd,
+                uint64_t* y_at, uint64_t* uv_at) {
+  (void)y;
+  (void)y_bytes;
+  (void)uv;
+  (void)uv_bytes;
+  (void)fd;
+  (void)y_at;
+  (void)uv_at;
+  // No descriptor of a surface's pages is handed out here, so the caller copies from the
+  // guest's own planes.
+  return false;
+}
+
 }  // namespace idroid::iosurface

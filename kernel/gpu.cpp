@@ -995,4 +995,20 @@ void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock,
 
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}) == 0; }
 
+// Packets the host does not answer yet: the surface export and encode calls are part of the
+// same work as the display link's CarPlay path, and neither is in this tree. Saying so here
+// keeps the caller on the NV12 encoder, which needs nothing of the host.
+bool carplay_enabled() { return false; }
+
+bool carplay_encode(uint64_t token, int64_t pts, bool idr, uint64_t session, uint64_t limit,
+                    std::vector<uint8_t>& annex) {
+  (void)token;
+  (void)pts;
+  (void)idr;
+  (void)session;
+  (void)limit;
+  (void)annex;
+  return false;
+}
+
 }  // namespace idroid::gpu

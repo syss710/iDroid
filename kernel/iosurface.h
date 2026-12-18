@@ -86,4 +86,22 @@ void cpu_reads(uint32_t id);
 // writer's unlock.
 void cpu_writes(uint32_t id);
 
+// The screen encoder's view of a surface (kernel/vt_bridge.h). The adapter the firmware
+// carries wraps the frame it is about to compress in a scope: an arm, then the encode, then
+// the check that what it handed over was the picture it meant.
+//
+// carplay_token names the surface holding the frame at these plane addresses, or 0 when the
+// GPU's own frames cannot be encoded here: the caller then reads the guest's planes and the
+// app encodes those. carplay_encoded records that a token's frame was delivered, so the next
+// frame knows whether it may build on it. carplay_fallback says whether the pixels at `y` can
+// be read at all (a surface the GPU is working on in place cannot). ram_planes gives the host
+// addresses of a surface's planes for a copy-free read, and reports false when it has none,
+// which leaves the caller copying from the guest's own planes.
+uint64_t carplay_token(uint64_t y, uint64_t uv, uint64_t y_stride, uint64_t uv_stride);
+void carplay_encoded(uint64_t token);
+bool carplay_fallback(uint64_t y);
+bool carplay_scope(uint64_t mode);
+bool ram_planes(uint64_t y, uint64_t y_bytes, uint64_t uv, uint64_t uv_bytes, int* fd,
+                uint64_t* y_at, uint64_t* uv_at);
+
 }  // namespace idroid::iosurface

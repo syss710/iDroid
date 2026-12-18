@@ -88,6 +88,14 @@ void event_port_gone(uint64_t name);
 bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms);
 // Sets the event of port `name` to `value`.
 void event_signal(uint64_t name, uint64_t value);
+// The screen encoder's GPU path (kernel/vt_bridge.h): a frame taken from the surface the GPU
+// drew, without reading it back. It needs the host's export and encode calls, which this
+// tree does not carry yet, so nothing is enabled and the encoder reads the guest's planes.
+// carplay_encode answers whether the frame it was given was encoded, and fills `annex` with
+// the parameter sets it produced.
+bool carplay_enabled();
+bool carplay_encode(uint64_t token, int64_t pts, bool idr, uint64_t session, uint64_t limit,
+                    std::vector<uint8_t>& annex);
 // Shows surface `surface` on the display from the GPU's own picture of it (the host's display
 // link, kernel/display_link.h). False where the host shows nothing now. `*copied` (where
 // asked for): the picture is in the display's own buffer, and the surface may be drawn into

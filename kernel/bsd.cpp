@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "avc.h"
+#include "vt_bridge.h"
 #include "bsd_aio.h"
 #include "bluetooth.h"
 #include "bluetooth_nexus.h"
@@ -2204,6 +2205,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) && is_open_receiver(a[0]))
     return Sys::fail(d::EBADF_);
   switch (n) {
+    // The screen encoder adapter's own call (guest/screen/vt_bridge.c): the guest has a
+    // VideoToolbox frame this device cannot compress itself, so it comes here and the app's
+    // encoder answers. A nonzero result asks the caller to use its normal session.
+    case 0x7f10: return Sys::ok(vt::bridge(a));
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
       const int fd = static_cast<int>(a[0]);
