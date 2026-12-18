@@ -123,7 +123,7 @@ adb shell run-as dev.idroid.panel.fork grep -E "accessory|carplay|airplay" files
 显示端要出画面，还差三段，全部在 `bt/carplay` 之后的工作里：
 
 1. **副屏渲染**：客体把 CarPlay 界面渲染到 display 1。这一段的库已经重编好——`gpu/patches/reims-vgpu/0024`、`0025` 两个补丁已编进 `build/gpu/dist/lib/libreims_vgpu.so`（`scripts/build-gpu.sh lib host`），并随 992 版打进 APK。
-2. **硬件编码**：客体的 `VTCompressionSession` 经 `kernel/vt_bridge.h` → `app/hw_avc.cpp` → Android `MediaCodec`。屏幕编码适配器（`guest/screen/vt_bridge.c`）已打进固件缓存，App 侧编码服务（`libidroidavc.so`）也已编入包；缺的是内核侧把客体帧交给它的那一段——`kernel/iosurface.cpp` 与 `kernel/gpu.cpp` 里的 CarPlay 状态（`carplay_token`、`carplay_encode` 等）需要按本树较新的上游基线手工合并，不能照搬旧分支的文件，否则会回退上游修复。
+2. **硬件编码**：客体的 `VTCompressionSession` 经 `kernel/vt_bridge.h` → `app/hw_avc.cpp` → Android `MediaCodec`。这一段已经接上：适配器在固件缓存里，App 侧服务是 `libidroidavc.so`，内核在 `0x7f10` 这个调用上把帧交给它，走的是"读回客体平面 → MediaCodec"这条路。**GPU 快路径**（直接从 GPU 画好的 surface 编码、不做读回）还需要宿主侧的 export/encode 调用，尚未移植，所以 `gpu::carplay_enabled()` 现在返回 `false`。
 3. **回传给车机**：编码后的帧由 iOS 自己的 `airplayd` 发给显示端——这一段是 iOS 原生行为，不需要我们再写，但需要前两段先成立。
 
 在这三段完成前，用显示端测试只会在第 5 步停住：连得上，但没有画面。
