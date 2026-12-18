@@ -90,7 +90,7 @@ A2DP 走 `Avdtp` + `MediaSink`：只有对应设备是 Android 当前立体声�
 
 ### 与 CarPlay 的关系
 
-CarPlay 的音频**不经过面板通道**，因此不存在上面这个争用问题。真实车机的音频由 `carkitd` 经 ACC 专用通路直达 USB/Wi‑Fi 接口，既不碰 `Avdtp`/`MediaSink`，也不碰 Android 的 `AudioTrack`。两部分因此互不干扰：普通蓝牙设备（音箱、耳机）走面板 → Android A2DP；CarPlay 车机走 ACC → 车机硬件。CarPlay 本身（`accessory_route.*`、`rapportd`/`accessoryd`/`carkitd`、`CarPlayPhone`）尚未在本分支移植。
+CarPlay 的音频**不经过面板通道**，因此不存在上面这个争用问题。真实车机的音频由 `carkitd` 经 ACC 专用通路直达 USB/Wi‑Fi 接口，既不碰 `Avdtp`/`MediaSink`，也不碰 Android 的 `AudioTrack`。两部分因此互不干扰：普通蓝牙设备（音箱、耳机）走面板 → Android A2DP；CarPlay 车机走 ACC → 车机硬件。CarPlay 的**连接侧**（守护进程、车机 Wi‑Fi、`accessory_route.h`）在 [无线 CarPlay](carplay.md) 里，会话音视频仍未移植。
 
 构建前把 BlueZ [sbc-2.1](https://www.kernel.org/pub/linux/bluetooth/sbc-2.1.tar.xz) 解压到 `work/bt/sbc-2.1`（SHA256 `426633cabd7c798236443516dfa8335b47e004b0ef37ff107e0c7ead3299fcc2`），`scripts/build-apk.sh` 会调用 `scripts/build-bluetooth-sbc.sh` 编译它并附带许可文件。没有这份源码时构建会明确报错，不会静默跳过。
 
