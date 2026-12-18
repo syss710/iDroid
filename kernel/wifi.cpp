@@ -823,12 +823,14 @@ Sys handle_set_a80211(const A80211Req& req) {
       if (req.req_len > kMaxSsidBytes) return Sys::ok();
       if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
       stage_ssid(gp<uint8_t>(req.req_data), req.req_len);
+      ILOG(kMissing, "wifi ssid=%.*s", static_cast<int>(req.req_len), gp<uint8_t>(req.req_data));
       return Sys::ok();
     }
     case 3: {  // CIPHER_KEY: the passphrase itself, when the firmware sends it here
       if (!req.req_data || !req.req_len || req.req_len > kMaxPskBytes) return Sys::ok();
       if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
       stage_psk(gp<uint8_t>(req.req_data), req.req_len);
+      ILOG(kMissing, "wifi psk len=%u", req.req_len);
       return Sys::ok();
     }
     case 10:   // SCAN_REQ
@@ -899,8 +901,11 @@ Sys handle_set_a80211(const A80211Req& req) {
       // report(). Only a network that is not the current one goes this way, so a re-assert
       // of the association iOS already has keeps its synchronous answer.
       if (staged_association() && !same_network(g_staged, r)) {
-        if (queue_join()) return Sys::ok();
+        uint32_t seq = queue_join();
+        ILOG(kMissing, "wifi associate: join queued seq=%u", seq);
+        if (seq) return Sys::ok();
       }
+      ILOG(kMissing, "wifi associate: staged=%d current=%d", staged_association() ? 1 : 0, r.associated ? 1 : 0);
       if (g_shared && r.powered && r.associated) {
         uint32_t eff_addr = 0, eff_mask = 0;
         trap::net_en0_ipv4(&eff_addr, &eff_mask);
@@ -933,7 +938,22 @@ Sys handle_set_a80211(const A80211Req& req) {
       if (req.req_data && vm::range_in_guest(req.req_data, req.req_len) &&
           passphrase_shaped(gp<uint8_t>(req.req_data), req.req_len))
         stage_psk(gp<uint8_t>(req.req_data), req.req_len);
-      ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
+      // Unknown types are where a join can hide: keep the head of the payload, which is
+      // enough to recognise an SSID or a passphrase.
+      {
+        char head[97] = {};
+        unsigned shown = 0;
+        if (req.req_data && vm::range_in_guest(req.req_data, req.req_len)) {
+          const uint8_t* p = gp<uint8_t>(req.req_data);
+          for (unsigned i = 0; i < req.req_len && i < 32; ++i) {
+            static const char digits[] = "0123456789abcdef";
+            head[shown++] = digits[p[i] >> 4];
+            head[shown++] = digits[p[i] & 15];
+          }
+        }
+        ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u data=%s", req.req_type, req.req_val, req.req_len,
+             head);
+      }
       return Sys::ok();
   }
 }

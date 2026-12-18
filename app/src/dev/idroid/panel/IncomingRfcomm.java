@@ -43,6 +43,15 @@ final class IncomingRfcomm {
     signal(2, CONNECT, 3, LOCAL);
   }
 
+  // The accessory conversation is opaque binary, and the interesting part is the iAP2
+  // control message id, so keep the head of each payload in the log.
+  private static void trace(String direction, byte[] p, int from, int size) {
+    StringBuilder text = new StringBuilder();
+    for (int i = from, end = Math.min(from + 16, from + size); i < end; ++i)
+      text.append(String.format(java.util.Locale.ROOT, "%02x", p[i] & 255));
+    android.util.Log.i("iDroidBLE", "iAP2 " + direction + "=" + text + (size > 16 ? "…" : ""));
+  }
+
   void close() {
     if (state == State.CLOSED)
       return;
@@ -260,6 +269,7 @@ final class IncomingRfcomm {
       if (grant)
         credits = Math.min(65535, credits + (p[3] & 255));
       if (size != 0) {
+        trace("in", p, start, size);
         write.accept(Arrays.copyOfRange(p, start, start + size));
         if (creditMode && --granted <= 2 && ready()) {
           byte[] add = {(byte) addr, (byte) 255, 1, 5, 0};
@@ -275,6 +285,7 @@ final class IncomingRfcomm {
   void data(byte[] bytes) {
     if (state == State.CLOSED || bytes.length == 0)
       return;
+    trace("out", bytes, 0, bytes.length);
     if (bytes.length > 32768 - queued) {
       close();
       return;
