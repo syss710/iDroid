@@ -134,6 +134,16 @@ adb shell run-as dev.idroid.panel.fork grep -E "accessory|carplay|airplay" files
 | iOS 里 Wi‑Fi 显示的还是手机原来那张网 | App 没有持有车机 Network（`AccessoryJoin.linkOf()` 为 null）；看 `adb logcat -s iDroidBLE` |
 | CarPlay 页仍然空白 | 固件没重新裁剪，见第 1 步判据 |
 
+### 编码服务本身的自检
+
+`vt:` 那几行只有在真实会话里才会出现，一旦没有就分不清是"没会话"还是"内核这一段坏了"。`tests/host/avctest.cpp` 把内核这一段单独跑起来：它连着 App 里的编码服务，编两帧 1920×1080 的 NV12，再按 `vt::Stream` 的做法转成 AVCC。首帧必须带 SPS、PPS 和 IDR 切片，新会话必须重新从关键帧开始。
+
+```sh
+scripts/test-host.sh          # 会跑到 avctest；没有 App 时它自己报 SKIP
+```
+
+跳过说明 App 没在跑，或者测试进程读不到它的 `IDROID_AVC`；那时设上 `IDROID_AVC=<名字>` 再单独跑一次 `build/host/avctest` 即可。这条通了，就只剩客体里的适配器和真实会话两步。
+
 ## 7. 还没做的：画面与音频
 
 显示端要出画面，还差三段，全部在 `bt/carplay` 之后的工作里：
@@ -142,7 +152,7 @@ adb shell run-as dev.idroid.panel.fork grep -E "accessory|carplay|airplay" files
 2. **硬件编码**：客体的 `VTCompressionSession` 经 `kernel/vt_bridge.h` → `app/hw_avc.cpp` → Android `MediaCodec`。这一段已经接上：适配器在固件缓存里，App 侧服务是 `libidroidavc.so`，内核在 `0x7f10` 这个调用上把帧交给它，走的是"读回客体平面 → MediaCodec"这条路。**GPU 快路径**（直接从 GPU 画好的 surface 编码、不做读回）还需要宿主侧的 export/encode 调用，尚未移植，所以 `gpu::carplay_enabled()` 现在返回 `false`。
 3. **回传给车机**：编码后的帧由 iOS 自己的 `airplayd` 发给显示端——这一段是 iOS 原生行为，不需要我们再写，但需要前两段先成立。
 
-第 1、2 两段已具备，第 3 段是 iOS 自己的事。所以现在的预期是**有可能出画面**，但第一次跑需要看日志确认编码链是否真的被调用。
+第 1、2 两段已具备，第 3 段是 iOS 自己的事。所以现在的预期是**有可能出画面**，但第一次跑需要看日志确认编码链是否真的被调用。第 2 段的内核部分可以用第 6 节的 `avctest` 先单独验掉，剩下的未知只有客体里的适配器与真实会话本身。
 
 ## 8. 用 DiPlay 当车机（实测记录）
 
