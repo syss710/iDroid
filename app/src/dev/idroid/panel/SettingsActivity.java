@@ -460,7 +460,11 @@ public final class SettingsActivity extends Activity {
         } else if (request == AccessorySession.REQUEST_NEARBY_WIFI) {
             // The grant was the last thing the head unit's hotspot ask waited for.
             if (results.length == 1 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
-                AccessorySession.requestHotspot(this);
+                AccessorySession.resumeHotspot(this);
+        } else if (request == AccessorySession.REQUEST_SCAN_LOCATION) {
+            // The network list needs location for scan results; open it again with them.
+            if (results.length == 1 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                AccessorySession.show(this);
         }
     }
 

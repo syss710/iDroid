@@ -44,9 +44,11 @@ final class AccessoryNetwork implements AutoCloseable {
             listener.lost("车机独立网络需要 Android 12 或更高版本");
             return;
         }
+        // A null password asks for an open network: a head unit's own hotspot is not always
+        // WPA2, and the caller learned which it is from the scan it listed.
         if (ssid == null || ssid.isEmpty() || ssid.indexOf('\0') >= 0
                 || ssid.getBytes(StandardCharsets.UTF_8).length > 32
-                || password == null || !password.matches("[ -~]{8,63}")) {
+                || (password != null && !password.matches("[ -~]{8,63}"))) {
             listener.lost("请检查车机热点名称和 WPA2 密码");
             return;
         }
@@ -66,11 +68,12 @@ final class AccessoryNetwork implements AutoCloseable {
                 listener.lost("请先打开 Wi-Fi");
                 return;
             }
+            WifiNetworkSpecifier.Builder specifier = new WifiNetworkSpecifier.Builder().setSsid(ssid);
+            if (password != null) specifier.setWpa2Passphrase(password);
             NetworkRequest request = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .setNetworkSpecifier(new WifiNetworkSpecifier.Builder()
-                            .setSsid(ssid).setWpa2Passphrase(password).build())
+                    .setNetworkSpecifier(specifier.build())
                     .build();
             Lease lease = new Lease(cm.getActiveNetwork());
             current = lease;
