@@ -87,6 +87,8 @@ constexpr uint8_t kRecvIpv6PktInfo = 1u << 3;    // IPV6_RECVPKTINFO (61) / IPV6
 constexpr uint8_t kRecvIpv62292Pkt = 1u << 4;    // IPV6_2292PKTINFO (19)
 constexpr uint8_t kRecvIpv6HopLimit = 1u << 5;   // IPV6_RECVHOPLIMIT (37)
 constexpr uint8_t kRecvIpv62292Hop = 1u << 6;    // IPV6_2292HOPLIMIT (20)
+constexpr uint16_t kRecvTimestamp = 1u << 7;          // SOL_SOCKET SO_TIMESTAMP (0x0400)
+constexpr uint16_t kRecvTimestampMonotonic = 1u << 8;  // SOL_SOCKET SO_TIMESTAMP_MONOTONIC (0x0800)
 
 constexpr uint8_t kGuestReuseAddr = 1u << 0;     // SO_REUSEADDR (0x0004)
 constexpr uint8_t kGuestReusePort = 1u << 1;     // SO_REUSEPORT (0x0200)
@@ -126,7 +128,7 @@ struct IcmpState {
 };
 
 struct SocketMeta {
-  std::atomic<uint8_t> recv_cmsg_mask{0};
+  std::atomic<uint16_t> recv_cmsg_mask{0};
   std::atomic<uint8_t> reuse_mask{0};
   std::atomic<bool> is_icmp_v4{false};
   std::atomic<bool> is_icmp_v6{false};
@@ -209,15 +211,15 @@ bool icmp_get_hdrincl(int fd) {
   return m && m->hdrincl.load(std::memory_order_acquire);
 }
 
-uint8_t get_recv_cmsg_mask(int fd) {
+uint16_t get_recv_cmsg_mask(int fd) {
   auto m = socket_meta(fd, false);
   return m ? m->recv_cmsg_mask.load(std::memory_order_relaxed) : 0;
 }
 
-void set_recv_cmsg_bit(int fd, uint8_t bit, bool on) {
+void set_recv_cmsg_bit(int fd, uint16_t bit, bool on) {
   if (auto m = socket_meta(fd, true)) {
     if (on) m->recv_cmsg_mask.fetch_or(bit, std::memory_order_relaxed);
-    else m->recv_cmsg_mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_relaxed);
+    else m->recv_cmsg_mask.fetch_and(static_cast<uint16_t>(~bit), std::memory_order_relaxed);
   }
 }
 
@@ -1863,6 +1865,11 @@ int message_flags(uint32_t flags) {
 // IPV6_2292HOPLIMIT 20, IPV6_TCLASS 36, IPV6_RECVHOPLIMIT 37, IPV6_PKTINFO 46,
 // IPV6_HOPLIMIT 47, IPV6_RECVPKTINFO 61).
 constexpr int kDarwinSolSocket = 0xffff;
+// bsd/sys/socket.h: the ancillary records SOL_SOCKET carries (Darwin's own numbering, not
+// Linux's).
+constexpr int kDarwinScmRights = 0x01;
+constexpr int kDarwinScmTimestamp = 0x02;
+constexpr int kDarwinScmTimestampMonotonic = 0x04;
 constexpr int kDarwinIpTos = 3;
 constexpr int kDarwinIpTtl = 4;
 constexpr int kDarwinIpRecvDstAddr = 7;
@@ -2015,7 +2022,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 // that do not fit are closed and the message marked truncated. Returns the bytes written.
 uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
-  const uint8_t rmask = get_recv_cmsg_mask(fd);
+  const uint16_t rmask = get_recv_cmsg_mask(fd);
   // Collect IPv4 fields before emitting them in XNU ip_savecontrol order,
   // independently of Linux's control-message order.
   uint8_t pkt[12] = {}, sdl[20] = {}, v4m = 0;
@@ -2042,7 +2049,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       if (fit < n) *truncated = true;
       if (!fit) continue;
       uint32_t clen = static_cast<uint32_t>(kDarwinCmsgHeader + fit * 4);
-      int32_t level = kDarwinSolSocket, type = SCM_RIGHTS;
+      int32_t level = kDarwinSolSocket, type = kDarwinScmRights;
       memcpy(dst + at, &clen, 4);
       memcpy(dst + at + 4, &level, 4);
       memcpy(dst + at + 8, &type, 4);
@@ -2108,6 +2115,15 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6Tclass &&
                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       emit_cmsg(IPPROTO_IPV6, kDarwinIpv6Tclass, CMSG_DATA(c), 4);
+    } else if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_TIMESTAMP &&
+               c->cmsg_len >= CMSG_LEN(sizeof(timeval))) {
+      // The arrival stamp, asked for through SO_TIMESTAMP (accepted before but never
+      // answered, so a guest that read it saw the packet arrive at the epoch).
+      const auto* tv = reinterpret_cast<const timeval*>(CMSG_DATA(c));
+      int64_t at[2] = {tv->tv_sec, tv->tv_usec};
+      if (rmask & kRecvTimestamp) emit_cmsg(kDarwinSolSocket, kDarwinScmTimestamp, at, sizeof at);
+      if (rmask & kRecvTimestampMonotonic)
+        emit_cmsg(kDarwinSolSocket, kDarwinScmTimestampMonotonic, at, sizeof at);
     }
   }
   // XNU copyout_control copies a byte prefix of each aligned record. Exhausting
@@ -2728,15 +2744,15 @@ int parse_bool_opt(uint64_t addr, uint64_t len, bool* out_on, bool allow_byte = 
 // Individual Darwin receive-cmsg getters report only their own requested bit while enabling
 // the shared Linux option when any bit in `group_mask` is set; updates commit after host success.
 Sys recv_cmsg_option(int fd, const uint64_t* a, bool get, int linux_level, int linux_opt,
-                     uint8_t bit, uint8_t group_mask) {
+                     uint16_t bit, uint16_t group_mask) {
   if (get) {
     int enabled = (get_recv_cmsg_mask(fd) & bit) ? 1 : 0;
     return option_result(a, enabled);
   }
   bool on = false;
   if (int e = parse_bool_opt(a[3], a[4], &on)) return Sys::fail(e);
-  const uint8_t cur = get_recv_cmsg_mask(fd);
-  const uint8_t next = on ? static_cast<uint8_t>(cur | bit) : static_cast<uint8_t>(cur & ~bit);
+  const uint16_t cur = get_recv_cmsg_mask(fd);
+  const uint16_t next = on ? static_cast<uint16_t>(cur | bit) : static_cast<uint16_t>(cur & ~bit);
   int lval = (next & group_mask) ? 1 : 0;
   if (setsockopt(fd, linux_level, linux_opt, &lval, sizeof lval) < 0)
     return Sys::fail(d::err(errno));
@@ -2941,7 +2957,13 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         nosigpipe = true;
         break;
       case kSoTimestamp:
-      case kSoTimestampMonotonic:
+      case kSoTimestampMonotonic: {
+        // Both Darwin options ask Linux for the same arrival stamp; which record the guest
+        // gets back is decided by the bit, so setting one never turns the other off.
+        const uint16_t bit = opt == kSoTimestamp ? kRecvTimestamp : kRecvTimestampMonotonic;
+        return recv_cmsg_option(fd, a, get, SOL_SOCKET, SO_TIMESTAMP, bit,
+                                kRecvTimestamp | kRecvTimestampMonotonic);
+      }
       case kSoTimestampContinuous:
       case kSoTimestampContinuousIos26:
       case kSoNoAddrErr:
