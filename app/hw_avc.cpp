@@ -174,7 +174,10 @@ bool HwAvc::configure(int fps, int bitrate, const char* codecName, bool hints, b
   set("height", height_);
   set("bitrate", bitrate);
   set("frame-rate", fps);
-  set("i-frame-interval", 2);
+  // A key frame is the one frame the encoder cannot reuse: at 1080p it costs several times a
+  // predicted frame, and a receiver that waits for one sees a stutter. Four seconds is still
+  // quick recovery for a lost packet.
+  set("i-frame-interval", 4);
   set("color-format", kNV12);
   set("color-standard", 4);  // COLOR_STANDARD_BT601_NTSC
   set("color-range", 1);     // COLOR_RANGE_FULL

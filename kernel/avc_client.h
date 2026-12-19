@@ -132,7 +132,9 @@ inline bool with_encoded(int w, int h, const uint8_t* y, int ys, const uint8_t* 
     copy(c.region + w*h, uv, uvs, h/2);
     received = send(c.sock, &f, sizeof(f), MSG_NOSIGNAL) == sizeof(f) && receive();
   }
-  if (!received || !r.bytes || r.bytes > kOutput || (fresh && !c.timeout(240))) {
+  // A second: a key frame on a busy encoder can take longer than a frame's worth of time, and
+  // giving up on it costs the channel (and a new key frame) - which is a stall, not a saving.
+  if (!received || !r.bytes || r.bytes > kOutput || (fresh && !c.timeout(1000))) {
     c.reset();
     return false;
   }

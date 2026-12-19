@@ -3,10 +3,12 @@
 #include "../../kernel/avc_protocol.h"
 #include <android/log.h>
 #include <android/sharedmem.h>
+#include <algorithm>
 #include <cerrno>
 #include <ctime>
 #include <jni.h>
 #include <pthread.h>
+#include <sys/system_properties.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <vector>
@@ -35,6 +37,14 @@ int64_t micros() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
+// What the encoder is asked for, overridable without a build: a wireless CarPlay link carries
+// a few megabits a second, and an encoder told to produce more than the link can carry fills
+// the sender's queue, which is a stutter rather than a sharper picture.
+int setting(const char* key, int fallback) {
+  char value[PROP_VALUE_MAX] = {};
+  return __system_property_get(key, value) > 0 ? atoi(value) : fallback;
 }
 
 struct SurfaceRam {
@@ -112,13 +122,20 @@ void serve(int sock, uint8_t* base) {
     bool reset = width != f.width || height != f.height;
     if (reset) {
       codec.close();
-      if (!codec.open(f.width, f.height, 60)) {
+      const int fps = setting("debug.idroid.avc_fps", 30);
+      const int bitrate = setting("debug.idroid.avc_bitrate", 0);
+      // A bit per frame pixel per second, halved: what a CarPlay-sized screen needs to look
+      // sharp, and what a car's access point can be expected to carry.
+      const long long auto_bitrate =
+          std::clamp<long long>(static_cast<long long>(f.width) * f.height * fps / 16, 2000000, 8000000);
+      if (!codec.open(f.width, f.height, fps, bitrate ? bitrate : static_cast<int>(auto_bitrate))) {
         AVC_LOG("hardware encoder unavailable %ux%u", f.width, f.height);
         break;
       }
       width = f.width;
       height = f.height;
-      AVC_LOG("opened %s %ux%u", codec.name(), width, height);
+      AVC_LOG("opened %s %ux%u fps=%d bitrate=%d", codec.name(), width, height, fps,
+              bitrate ? bitrate : static_cast<int>(auto_bitrate));
     }
     if (reset) {
       last = start = total = worst = maxGap = 0;
@@ -128,8 +145,10 @@ void serve(int sock, uint8_t* base) {
     }
     const auto t = micros();
     HwAvc::Timing timing{};
+    // A key frame on a busy encoder takes longer than a predicted one; giving up on it costs
+    // the channel and a new key frame, which reads as a freeze rather than as a dropped frame.
     if (!codec.encode(y, ys, uv, uvs, f.pts, reset || f.idr,
-                      bytes, reset ? 500 : 160, &timing)
+                      bytes, reset ? 800 : 400, &timing)
         || bytes.empty() || bytes.size() > kOutput) {
       AVC_LOG("failed frame %u", f.sequence);
       break;
