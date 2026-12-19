@@ -50,9 +50,9 @@ final class IncomingRfcomm {
   // control message id, so keep the head of each payload in the log.
   private static void trace(String direction, byte[] p, int from, int size) {
     StringBuilder text = new StringBuilder();
-    for (int i = from, end = Math.min(from + 16, from + size); i < end; ++i)
+    for (int i = from, end = Math.min(from + 64, from + size); i < end; ++i)
       text.append(String.format(java.util.Locale.ROOT, "%02x", p[i] & 255));
-    android.util.Log.i("iDroidBLE", "iAP2 " + direction + "=" + text + (size > 16 ? "…" : ""));
+    RadioLog.log("iDroidBLE", "iAP2 " + direction + "=" + text + (size > 64 ? "…" : ""));
   }
 
   void close() {

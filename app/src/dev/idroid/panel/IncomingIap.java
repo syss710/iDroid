@@ -26,11 +26,16 @@ final class IncomingIap {
   }
 
   private static final UUID PHONE = UUID.fromString("00000000-deca-fade-deca-deafdecacafe");
+  // The Apple side of wireless CarPlay: what a car looks for before it will talk to a phone. It
+  // belongs in the phone's EIR and SRDB, both of which Android writes itself, so it is offered as
+  // a record nothing is ever spoken on rather than as a profile.
+  static final UUID PHONE_WIRELESS = UUID.fromString("2D8D2466-E14D-451C-88BC-7301ABEA291A");
   private static final String TAG = "iDroidBLE";
   private final BluetoothAdapter adapter;
   private final Handler main;
   private final Listener listener;
   private BluetoothServerSocket server;
+  private BluetoothServerSocket announced;
   private Session active;
 
   IncomingIap(BluetoothAdapter adapter, Handler main, Listener listener) {
@@ -48,11 +53,51 @@ final class IncomingIap {
       BluetoothServerSocket endpoint = adapter.listenUsingRfcommWithServiceRecord("iAP2", PHONE);
       server = endpoint;
       new Thread(() -> accept(endpoint), "iap-accept").start();
-      Log.i(TAG, "Incoming RFCOMM listening");
+      RadioLog.log(TAG, "Incoming RFCOMM listening");
       return true;
     } catch (IOException | SecurityException unavailable) {
       Log.w(TAG, "Incoming RFCOMM unavailable");
       return false;
+    }
+  }
+
+  // A record whose only job is to sit in the service discovery database of the radio under a
+  // given 128-bit UUID. A peer that dials it anyway is answered with silence until it leaves:
+  // closing the channel at once would look like a refusal and invite a retry.
+  void announce(UUID uuid) {
+    if (announced != null || adapter == null)
+      return;
+    try {
+      BluetoothServerSocket endpoint = adapter.listenUsingRfcommWithServiceRecord("iPhone", uuid);
+      announced = endpoint;
+      new Thread(() -> {
+        while (true) {
+          try {
+            BluetoothSocket socket = endpoint.accept();
+            new Thread(() -> listen(socket), "iap-announce-peer").start();
+          } catch (IOException | SecurityException end) {
+            return;
+          }
+        }
+      }, "iap-announce").start();
+      RadioLog.log(TAG, "Published " + uuid);
+    } catch (IOException | SecurityException unavailable) {
+      Log.w(TAG, "Cannot publish " + uuid);
+    }
+  }
+
+  private static void listen(BluetoothSocket socket) {
+    try {
+      RadioLog.log(TAG, "announced record dialled by " + socket.getRemoteDevice().getAddress());
+      byte[] discard = new byte[512];
+      try (InputStream in = socket.getInputStream()) {
+        while (in.read(discard) >= 0) {
+        }
+      }
+    } catch (IOException | SecurityException ended) {
+      // The peer owns this channel; nothing is spoken on it.
+    } finally {
+      close(socket);
     }
   }
 
@@ -86,10 +131,10 @@ final class IncomingIap {
               if (!accepted) {
                 active = null;
                 close(socket);
-                Log.i(TAG, "Incoming RFCOMM rejected");
+                RadioLog.log(TAG, "Incoming RFCOMM rejected");
                 return;
               }
-              Log.i(TAG, "Incoming RFCOMM accepted");
+              RadioLog.log(TAG, "Incoming RFCOMM accepted");
               session.writer.start();
               session.reader.start();
             })) {
@@ -160,7 +205,7 @@ final class IncomingIap {
       reader.interrupt();
       writer.interrupt();
       close(socket);
-      Log.i(TAG, "Incoming RFCOMM ended " + reason + " rx=" + received + " tx=" + sent);
+      RadioLog.log(TAG, "Incoming RFCOMM ended " + reason + " rx=" + received + " tx=" + sent);
       listener.onDisconnected();
     }
 
@@ -182,7 +227,7 @@ final class IncomingIap {
                 inbound.release();
                 if (active == this) {
                   if (received == 0)
-                    Log.i(TAG, "Incoming RFCOMM first rx=" + data.length);
+                    RadioLog.log(TAG, "Incoming RFCOMM first rx=" + data.length);
                   received += data.length;
                   listener.onData(data);
                 }
@@ -206,7 +251,7 @@ final class IncomingIap {
           byte[] bytes = out.take();
           output.write(bytes);
           if (sent == 0)
-            Log.i(TAG, "Incoming RFCOMM first tx=" + bytes.length);
+            RadioLog.log(TAG, "Incoming RFCOMM first tx=" + bytes.length);
           sent += bytes.length;
         }
       } catch (InterruptedException stopped) {

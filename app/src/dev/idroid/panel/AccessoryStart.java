@@ -24,6 +24,10 @@ import java.util.Arrays;
 final class AccessoryStart {
     private static final String TAG = "iDroidBLE";
     private static final int START_SESSION = 0x4301;
+    // The older of the two ways a head unit names its network: iAP2 0x5703
+    // AccessoryWiFiConfigurationInformation, the answer to the device's own 0x5702. It carries
+    // the access point and its key but no AirPlay endpoint, so the endpoint is found on it.
+    private static final int WIFI_INFO = 0x5703;
     // A message can be longer than one RFCOMM frame, so the stream is kept until it is whole.
     // One CarPlay start session is a few hundred bytes; anything past this is not one.
     private static final int KEEP = 8192;
@@ -44,14 +48,16 @@ final class AccessoryStart {
         for (int i = 0; i + 6 <= stream.length; ++i) {
             if ((stream[i] & 255) != 0x40 || (stream[i + 1] & 255) != 0x40) continue;
             int length = be16(stream, i + 2);
-            if (length < 2 || be16(stream, i + 4) != START_SESSION) continue;
+            int what = be16(stream, i + 4);
+            if (length < 2 || (what != START_SESSION && what != WIFI_INFO)) continue;
             if (i + 4 + length > stream.length) {
                 // The rest of this message is still on its way: hold the stream from its start.
                 keepFrom = i;
                 held = true;
                 break;
             }
-            start(context, stream, i + 6, i + 4 + length);
+            if (what == START_SESSION) start(context, stream, i + 6, i + 4 + length);
+            else wifi(context, stream, i + 6, i + 4 + length);
             keepFrom = i + 4 + length;
             i = keepFrom - 1;
         }
@@ -89,12 +95,12 @@ final class AccessoryStart {
         }
         if (ssid == null || ssid.isEmpty()) {
             // Said once, so a message this port cannot read is not silent about it.
-            Log.i(TAG, "carplay start unread: head=" + head(p, from, to));
+            RadioLog.log(TAG, "carplay start unread: head=" + head(p, from, to));
             return;
         }
         InetAddress endpoint = parse(address);
         // The passphrase never goes to the log: this one is the head unit's own network key.
-        Log.i(TAG, "carplay start: ssid=" + ssid + " security=" + security + " port=" + port
+        RadioLog.log(TAG, "carplay start: ssid=" + ssid + " security=" + security + " port=" + port
                 + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress())
                 + " passphrase=" + (passphrase == null || passphrase.isEmpty() ? "none" : "given"));
         final String network = ssid;
@@ -104,8 +110,97 @@ final class AccessoryStart {
     }
 
     private static String head(byte[] p, int from, int to) {
+        return head(p, from, to, 24);
+    }
+
+    // The body of 0x5703 names the network in one of three shapes: a list of parameters that
+    // hold a list each (iAP2's own), that inner list alone with the length first, or the same
+    // with the tag first, as the older firmware in the field writes it. Each reading is tried in
+    // turn and the first that names an access point wins; the raw body is logged either way, so
+    // a fourth shape would show up as one.
+    private static void wifi(Context context, byte[] p, int from, int to) {
+        String ssid = null, passphrase = null;
+        int security = 0, channel = 0, shape = 0;
+        for (int attempt = 1; attempt <= 3 && ssid == null; ++attempt) {
+            ssid = field(p, from, to, 1, attempt);
+            if (ssid == null) continue;
+            passphrase = field(p, from, to, 2, attempt);
+            security = number(p, from, to, 3, attempt);
+            channel = number(p, from, to, 4, attempt);
+            shape = attempt;
+        }
+        if (ssid == null || ssid.isEmpty()) {
+            // Said once, so a message this port cannot read is not silent about it.
+            RadioLog.log(TAG, "carplay wifi unread: body=" + head(p, from, to, 96));
+            return;
+        }
+        if ((passphrase == null || passphrase.isEmpty()) && security != 0)
+            passphrase = printable(p, from, to, ssid);
+        // The passphrase never goes to the log: this one is the head unit's own network key.
+        RadioLog.log(TAG, "carplay wifi: ssid=" + ssid + " security=" + security
+                + " channel=" + channel + " shape=" + shape
+                + " passphrase=" + (passphrase == null || passphrase.isEmpty() ? "none" : "given")
+                + " body=" + head(p, from, to, 96));
+        final String network = ssid;
+        final String key = passphrase == null || passphrase.isEmpty() ? null : passphrase;
+        main.post(() -> AccessoryJoin.start(context, network, key, null, 0, true));
+    }
+
+    private static String field(byte[] p, int from, int to, int want, int shape) {
+        for (int at = from; at + 4 <= to; ) {
+            int id, length, base, end;
+            if (shape == 3) {
+                // Tag, then the length of its value only.
+                id = be16(p, at);
+                length = be16(p, at + 2);
+                base = at + 4;
+                end = Math.min(to, base + length);
+            } else {
+                // A parameter's length includes its own four-byte header.
+                length = be16(p, at);
+                if (length < 4) return null;
+                id = be16(p, at + 2);
+                base = at + 4;
+                end = Math.min(to, at + length);
+                if (shape == 2) {
+                    String inner = field(p, base, end, want, 1);
+                    if (inner != null) return inner;
+                    at += length;
+                    continue;
+                }
+            }
+            if (id == want) return text(p, base, end);
+            at = end;
+        }
+        return null;
+    }
+
+    private static int number(byte[] p, int from, int to, int want, int shape) {
+        String value = field(p, from, to, want, shape);
+        if (value == null || value.isEmpty()) return 0;
+        return value.charAt(0) & 255;
+    }
+
+    // Last resort for a key nothing above could place: the other printable run in the message.
+    // A passphrase is 8 to 63 printable characters, and an access point's own name is longer
+    // only when it is not one.
+    private static String printable(byte[] p, int from, int to, String ssid) {
+        String best = null;
+        int at = from;
+        while (at < to) {
+            int start = at;
+            while (at < to && p[at] >= 0x20 && p[at] < 0x7f) ++at;
+            int length = at - start;
+            String run = new String(p, start, length, StandardCharsets.UTF_8);
+            if (length >= 8 && length <= 63 && !run.equals(ssid)) best = run;
+            ++at;
+        }
+        return best;
+    }
+
+    private static String head(byte[] p, int from, int to, int limit) {
         StringBuilder text = new StringBuilder();
-        for (int i = from; i < to && i < from + 24; ++i)
+        for (int i = from; i < to && i < from + limit; ++i)
             text.append(String.format(java.util.Locale.ROOT, "%02x", p[i] & 255));
         return text.toString();
     }

@@ -59,16 +59,19 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
 
     // The guest asked to join a network. Called on the main thread from WifiLink.
     static void begin(Context context, String ssid, String psk) {
-        start(context, ssid, psk, null, 0);
+        start(context, ssid, psk, null, 0, false);
     }
 
     // The head unit named the network and the endpoint on it in one message: join that
     // network, and publish that endpoint as soon as the link is up.
     static void begin(Context context, String ssid, String psk, InetAddress endpoint, int port) {
-        start(context, ssid, psk, endpoint, port);
+        start(context, ssid, psk, endpoint, port, true);
     }
 
-    private static void start(Context context, String ssid, String psk, InetAddress endpoint, int port) {
+    // The head unit named only its network (iAP2 0x5703): the endpoint on it is whatever it
+    // publishes there, which is found once the link is up.
+    static void start(Context context, String ssid, String psk, InetAddress endpoint, int port,
+                      boolean required) {
         if (context == null || ssid == null || ssid.isEmpty()) return;
         AccessoryJoin held = current;
         if (held != null && held.ssid.equals(ssid) && held.port == port &&
@@ -80,7 +83,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         current = join;
         // A network the head unit named is the only way to reach it, so it is joined even where
         // the phone's own Wi-Fi cannot stay up beside it.
-        join.lease.start(ssid, psk == null ? "" : psk, endpoint != null);
+        join.lease.start(ssid, psk == null ? "" : psk, required);
         join.main.postDelayed(join.watchdog, 60000);
     }
 
@@ -140,6 +143,22 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         this.link = properties;
         claim(endpoint, port);
         discovery.start(network);
+        if (endpoint == null) main.postDelayed(this::gateway, 8000);
+    }
+
+    // A head unit that named only its network still has to be told where its AirPlay service is:
+    // it listens on the address of its own access point, at the port an accessory always opens.
+    // Asked for only once discovery has had its say, and only when nothing else was published.
+    private void gateway() {
+        if (current != this || route != null || link == null) return;
+        InetAddress address = null;
+        for (android.net.RouteInfo r : link.getRoutes()) {
+            InetAddress candidate = r.getGateway();
+            if (candidate != null && !candidate.isAnyLocalAddress()) { address = candidate; break; }
+        }
+        if (address == null) return;
+        RadioLog.log(TAG, "carplay endpoint assumed at " + address.getHostAddress() + ":7000");
+        claim(address, 7000);
     }
 
     // An endpoint the car named is the one its AirPlay service listens on, so it is published

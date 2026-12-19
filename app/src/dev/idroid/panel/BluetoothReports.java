@@ -14,6 +14,9 @@ final class BluetoothReports {
   // Accessory-side Wireless iAP service class, not the phone-side CAFE UUID.
   // Interface reference: https://wiomoc.de/misc/posts/mfi_iap.html
   static final UUID IAP_ACCESSORY = UUID.fromString("00000000-deca-fade-deca-deafdecacaff");
+  // Vehicle side of wireless CarPlay. A car carries it in its EIR so that iOS offers it under
+  // Settings > General > CarPlay; Android keeps the remote EIR to itself, so it is put back here.
+  static final UUID CARPLAY_VEHICLE = UUID.fromString("EC884348-CD41-40A2-9727-575D50BF1FD3");
   private BluetoothReports() {}
 
   // Different payloads from the same peer (notably a name or service that
@@ -150,6 +153,13 @@ final class BluetoothReports {
       p[at++] = 6; // Incomplete list of 128-bit Service Class UUIDs; EIR is little-endian.
       for (long word :
           new long[] {IAP_ACCESSORY.getLeastSignificantBits(), IAP_ACCESSORY.getMostSignificantBits()})
+        for (int i = 0; i < 8; i++) p[at++] = (byte) (word >>> (8 * i));
+    }
+    if (services != null && Arrays.asList(services).contains(CARPLAY_VEHICLE)) {
+      p[at++] = 17;
+      p[at++] = 7; // Complete list: this is what makes the peer a car in bluetoothd's eyes.
+      for (long word :
+          new long[] {CARPLAY_VEHICLE.getLeastSignificantBits(), CARPLAY_VEHICLE.getMostSignificantBits()})
         for (int i = 0; i < 8; i++) p[at++] = (byte) (word >>> (8 * i));
     }
     if (name == null || name.isEmpty())

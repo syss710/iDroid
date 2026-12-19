@@ -25,6 +25,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   private boolean running, owned, inquiry, registered;
   private boolean discovering;
   private String panelName;
+  private String carplayVehicle;
   private final BluetoothReports.Inquiry found = new BluetoothReports.Inquiry();
   private final Runnable stopDiscovery = this::stopDiscovery;
   private final Runnable replay = () -> {
@@ -53,6 +54,8 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       }
     }, "radio-events");
     writer.start();
+    RadioLog.init(context);
+    carplayVehicle = carplayVehicle();
     try {
       int state;
       while ((state = in.read()) >= 0) {
@@ -226,6 +229,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     if (incoming != null) return;
     incoming = new IncomingIap(adapter, main, new IncomingIap.Listener() {
       public boolean onConnected(BluetoothDevice peer) {
+        RadioLog.log("iDroidBLE", "iAP2 from " + peer.getAddress() + " " + peer.getName());
         if (iapPeer != null || (address != null && (!up || !peer.equals(classic)))) return false;
         iapPeer = peer;
         early.reset();
@@ -261,6 +265,12 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       }
     });
     incoming.start();
+    if (carplayVehicle != null) {
+      // A car recognises an iPhone by the Apple side of wireless CarPlay. Android builds the SRDB
+      // from the records this process creates, so that UUID is published as a service that is
+      // never dialled - the car's own query is what sees it.
+      incoming.announce(IncomingIap.PHONE_WIRELESS);
+    }
   }
 
   private void answerIap(byte[] answer, boolean accepted) {
@@ -443,6 +453,9 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     }
   }
   private void connectedClassic() {
+    RadioLog.log("iDroidBLE", "classic up "
+        + (classic == null ? "?" : classic.getAddress() + " " + classic.getName()
+            + " bond=" + classic.getBondState()));
     up = true;
     main.removeCallbacks(expiry);
     completeClassic(0);
@@ -458,7 +471,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
         refreshSecurity();
         handOverKey();
         if (!keySent && at == 3000)
-          android.util.Log.i("iDroidBLE", "no key: bond=" + (classic == null ? -1 : classic.getBondState())
+          RadioLog.log("iDroidBLE", "no key: bond=" + (classic == null ? -1 : classic.getBondState())
               + " encrypted=" + encrypted + " size=" + keySize + " alg=" + algorithm);
       }, at);
     }
@@ -483,7 +496,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       return;
     keySent = true;
     if (!waitingEncryption) encryption(0);
-    android.util.Log.i("iDroidBLE", "link key handed to the guest");
+    RadioLog.log("iDroidBLE", "link key handed to the guest");
   }
   private final Runnable encryptionTimeout = () -> encryption(5);
   private void encryption(int status) {
@@ -549,7 +562,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
               .edit()
               .remove(classic.getAddress())
               .apply();
-        android.util.Log.i("iDroidBLE", "bond " + classic.getAddress() + " state=" + bond);
+        RadioLog.log("iDroidBLE", "bond " + classic.getAddress() + " state=" + bond);
         if (bond == BluetoothDevice.BOND_BONDED)
           handOverKey();
         if (!authenticating)
@@ -569,7 +582,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   private void pairNow(BluetoothDevice device) {
     try {
       if (device.getBondState() == BluetoothDevice.BOND_NONE && device.createBond())
-        android.util.Log.i("iDroidBLE", "pairing " + device.getAddress());
+        RadioLog.log("iDroidBLE", "pairing " + device.getAddress());
     } catch (SecurityException denied) {
       android.util.Log.w("iDroidBLE", "cannot pair " + device.getAddress(), denied);
     }
@@ -720,6 +733,27 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   // so the car's paired-device list shows the guest rather than this phone's model name.
   // Scan enable cannot follow: setScanMode became SystemApi in API 33 and is gone from API 37, so a
   // car can only pair while the phone is made discoverable from Bluetooth settings.
+  // A wireless dongle is listed by iOS from a field of its own EIR that Android never hands over.
+  // debug.idroid.carplay_vehicle names the prefix of the peers that get that field back
+  // (lowercase, e.g. "smartbox"); empty leaves every report as the radio sent it.
+  private static String carplayVehicle() {
+    try {
+      java.lang.Process p =
+          new ProcessBuilder("/system/bin/getprop", "debug.idroid.carplay_vehicle").start();
+      try (BufferedReader r = new BufferedReader
+               (new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+        String line = r.readLine();
+        p.destroy();
+        if (line == null)
+          return null;
+        line = line.trim().toLowerCase(Locale.ROOT);
+        return line.isEmpty() ? null : line;
+      }
+    } catch (IOException noProperty) {
+      return null;
+    }
+  }
+
   private void present(int enable, String name) {
     try {
       if (adapter == null) return;
@@ -867,6 +901,14 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       ParcelUuid[] cache = d.getUuids();
       UUID[] ids = new UUID[cache == null ? 0 : cache.length];
       for (int i = 0; i < ids.length; ++i) ids[i] = cache[i].getUuid();
+      if (carplayVehicle != null && name != null
+          && name.toLowerCase(Locale.ROOT).startsWith(carplayVehicle)) {
+        UUID[] offered = Arrays.copyOf(ids, ids.length + 1);
+        offered[ids.length] = BluetoothReports.CARPLAY_VEHICLE;
+        RadioLog.log("iDroidBLE",
+            "carplay vehicle " + mac + " " + name + " sdp=" + Arrays.toString(ids));
+        ids = offered;
+      }
       found.metadata(mac, cod, name, ids, now, inquiry ? events : null);
     } catch (SecurityException denied) {
       failed(253);

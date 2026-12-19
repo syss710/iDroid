@@ -452,3 +452,54 @@ net: <程序> outcome <ip>:<端口> -> <errno>
 
 - **发送端就是节流器，不是空中速率**。Wi-Fi `11n / 2412MHz / RSSI -15 / 链路 192Mbps`；把码率设到 8 Mbps，车机只收到 5.9 Mbps 且帧率掉到 24.6 fps，说明发送端按带宽丢帧。所以提高码率只会让关键帧更大、停顿更长（实测 8 Mbps 时 `maxGap` 1070–1302 ms、`touch2frame` 355 ms）。
 - 车机日志里 `xcertplay-usb` 那个通道名与链路无关，视频走的是车机 Wi-Fi；它的 `seqForwardGaps=0 / lateOrDuplicate=0` 也说明不丢包不乱序。
+
+## 13. 待查：客体启动 App 卡 0.8–1.3 秒（2026-12-19 记录，未开工）
+
+上面第 12 节剩下的那一半。已知事实：一次 App 切换期间编码路径只被喂了 `12 frames in 1692 ms`，`gap max 1326 ms`，卡住的瞬间画面停在交叉淡化中间的糊帧上；它同时也是「点开 App 慢」和「偶发 `touch2frame` 600 ms」的同一根因，收益比画质大。
+
+入手点：启动瞬间客体进程在等什么——SpringBoard / gpu-host 日志、`--log frames` 的 swap 记录、手机侧 CPU 占用。尚未动手。
+
+## 14. 车上的 smartBox 转接盒连不上（2026-12-19）
+
+车机屏幕上那台 `smartBox-71BB` 不是车厂主机，是把有线 CarPlay 转无线的转接盒。它的提示要求 iPhone 在**设置 → 通用 → 车载 CarPlay** 里看到并点选它（iOS 18 起的流程；旧系统是在蓝牙列表里配对）。DiPlay 能连、它连不上，差在两个 128 位 UUID——按 MFi 规范，两个都只写在 EIR（广播数据）里：
+
+| UUID | 谁写 | 作用 |
+| --- | --- | --- |
+| `EC884348-CD41-40A2-9727-575D50BF1FD3` | 车机 | 手机在 CarPlay 列表里看到这台车机 |
+| `2D8D2466-E14D-451C-88BC7301ABEA291A` | 手机 | 车机据此认出「这是支持无线 CarPlay 的 Apple 设备」 |
+
+iAP2 的 `…DECAFE` / `…DECACAFF` 是另一对，它们同时出现在 EIR **和** SDP 里——DiPlay 只看 SDP 里的 iAP2 服务，所以整条路走得通。
+
+两处都过不去，且都不在我们能改的那一层：
+
+1. **客体看不到车机的 CarPlay UUID**。面板报给客体的「查到了哪些设备」里，UUID 取自 Android 的 SDP 缓存（`Radio.java` 查询回调只有 `getUuids()`），而 Android 不把远端 EIR 交给应用。车机那个 UUID 只在 EIR 里，于是客体的 CarPlay 列表里永远没有 `smartBox-71BB`。
+2. **空口上手机不像 iPhone**。客体确实把 `2D8D2466…` 写进自己的 EIR（`bt-hci extended-inquiry=` 能看到），但空口发的是 Android 的 EIR，注入不了任意 128 位 UUID（见 [蓝牙](bluetooth.md) 的「主机可见性」一节）。车机要按规范先看到它，才肯协商 iAP2。
+
+仍然可能的两条路（都未验证）：
+
+- **面板替车机补一条 UUID**：在 `Radio`/`BluetoothReports` 报给客体的元数据里，给名称匹配 `smartBox` 的设备塞进 `EC884348`，看客体是否列出它。便宜，能直接判定车机做不做第二道检查；一旦做了，这条路就死。
+- **USB 蓝牙网卡 + `--usb-bluetooth`**（`IDROID_BT_CONTROLLER=panel-usb`）：客体的 H4 原样交给网卡（`kernel/bluetooth.cpp` 的 `open_endpoint`、`UsbRadio`），空口上就是客体自己的 EIR、SDP 与配对，两个 UUID 都真的存在。风险：客体按 Broadcom BCM4387C2 发私有命令，通用网卡可能让它起不来；文档里也写明这条路「未在真实适配器上验证过」。
+
+## 15. 车上的 smartBox 转接盒：旧协议 0x5703（2026-12-19）
+
+第 14 节的门槛修掉之后，盒子被客体列进「设置 → 通用 → 车载 CarPlay」，点选后连上了蓝牙、也建起了 iAP2，但会话没有起来。`files/radio.log`（面板自己落的日志，logcat 会把这些行冲掉）里 4 次尝试逐字相同：
+
+```
+1d00 / 1d01 / 1d02          识别通过，盒子自称 iAP2 MediaTransport
+aa00 / aa01 / aa02 / aa03   MFi 证书与挑战应答，全部正常
+5702                        客体问：你的热点叫什么？      （手机 → 盒子）
+5703                        盒子答：SSID/口令/加密/信道     （盒子 → 手机）
+                            ← 客体只回 RFCOMM 的 ACK，20 秒后盒子放弃重连
+```
+
+`0x5702`/`0x5703` 是**旧版**无线 CarPlay 交换热点凭据的一对消息（新协议是 `0x4300`/`0x4301`，DiPlay 走的就是新的那套）。旧协议里"加入这个热点"是手机自己的事，而客体 join 不了任何热点——iOS 26 的 `wifid` 走的是本分支没有实现的那套接口。所以不是认证、不是配对、也不是发现，而是**凭据到了客体手上却没人去加入**。
+
+改法：面板在入站 iAP2 里也认 `0x5703`，把 SSID / 口令 / 加密方式解出来（报文布局有三种写法，依次试），然后自己做那次加入——和 `0x4301` 走同一条路（`AccessoryJoin`，`required=true`）。旧协议里没有端点，端点靠那张网上的 `_airplay._tcp` 发现；8 秒还没有结果就退到 `网关:7000`。
+
+`debug.idroid.carplay_vehicle` 那个开关仍然决定是否给盒子补 UUID，其余不变。
+
+iAP2 的逐帧日志在 `files/radio.log`（每条前 64 字节、带毫秒时间戳、2 MB 轮转），取法：
+
+```sh
+adb exec-out "run-as dev.idroid.panel.fork cat files/radio.log"
+```
