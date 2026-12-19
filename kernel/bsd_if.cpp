@@ -17,7 +17,9 @@
 #include <cstring>
 #include <vector>
 
+#include "accessory_route.h"
 #include "darwin.h"
+#include "log.h"
 #include "path.h"
 #include "proc.h"
 #include "trap.h"
@@ -96,11 +98,30 @@ uint32_t ipv4_source(uint32_t destination) {
   return ok ? src.sin_addr.s_addr : 0;
 }
 
+// --log missing: what the guest is told about en0's IPv4, printed only when it changes. iOS decides
+// from exactly this whether the network it is on reaches anything - SCNetworkReachability and every
+// app's idea of being online come from the address, the router and whether a default route was
+// announced. When an app says there is no internet while packets would otherwise flow, this line
+// and the car's own interface index are the whole picture.
+void report_en0(const NetIfInfo& info, const char* how) {
+  static uint32_t said[4] = {0xffffffffu, 0, 0, 0};
+  static const char* told_how = nullptr;
+  const uint32_t now[4] = {info.addr, info.mask, info.gateway, info.has_default ? 1u : 0u};
+  if (told_how == how && memcmp(said, now, sizeof now) == 0) return;
+  memcpy(said, now, sizeof now);
+  told_how = how;
+  ILOG(kMissing, "net: en0 addr=%u.%u.%u.%u mask=%u.%u.%u.%u router=%u.%u.%u.%u default=%u (%s, accessory=%u)",
+       info.addr & 0xff, (info.addr >> 8) & 0xff, (info.addr >> 16) & 0xff, (info.addr >> 24) & 0xff,
+       info.mask & 0xff, (info.mask >> 8) & 0xff, (info.mask >> 16) & 0xff, (info.mask >> 24) & 0xff,
+       info.gateway & 0xff, (info.gateway >> 8) & 0xff, (info.gateway >> 16) & 0xff,
+       (info.gateway >> 24) & 0xff, info.has_default ? 1u : 0u, how, trap::accessory_index());
+}
+
 NetIfInfo net_if_info() {
   NetIfInfo info;
   const uint32_t dest = htonl(0xc0000201);
   info.addr = ipv4_source(dest);
-  if (!info.addr) return info;
+  if (!info.addr) { report_en0(info, "no source"); return info; }
 
   // The Android app receives LinkProperties for its default network. Match the
   // source, even during handover, before taking its prefix or next hop.
@@ -114,6 +135,7 @@ NetIfInfo net_if_info() {
       info.gateway = entry[2];
       info.has_default = entry[3] != 0;
       fclose(f);
+      report_en0(info, "network-v4");
       return info;
     }
     fclose(f);

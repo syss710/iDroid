@@ -2547,6 +2547,26 @@ Sys connect_socket(int fd, Address& dst) {
   }
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
+  if (result.err) {
+    // --log missing: a connection that never left names the address the guest wanted and why the
+    // phone's stack refused it. An app that says there is no internet while this stays silent
+    // never tried at all, which is a different problem from one that tried and was refused.
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 24) {
+      char where[64] = "?";
+      const auto family = dst.ptr()->sa_family;
+      if (family == AF_INET) {
+        const auto& v4 = reinterpret_cast<const sockaddr_in&>(*dst.ptr());
+        const auto* a = reinterpret_cast<const uint8_t*>(&v4.sin_addr);
+        snprintf(where, sizeof where, "%u.%u.%u.%u:%u", a[0], a[1], a[2], a[3], ntohs(v4.sin_port));
+      } else if (family == AF_INET6) {
+        snprintf(where, sizeof where, "[ipv6]:%u",
+                 ntohs(reinterpret_cast<const sockaddr_in6&>(*dst.ptr()).sin6_port));
+      }
+      ILOG(kMissing, "net: %s connect %s -> %d", ::idroid::g_exe_path, where,
+           static_cast<int>(result.err));
+    }
+  }
   return result;
 }
 
@@ -2575,6 +2595,29 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  // --log missing: the answer the guest gets about a connection it started without waiting. A
+  // guest that reports no internet while these keep coming back zero has a name or policy
+  // problem, not a path problem; one whose attempts come back with an error has a path problem,
+  // and the errno says which.
+  {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 40) {
+      sockaddr_storage peer{};
+      socklen_t peer_len = sizeof peer;
+      if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0) {
+        char where[64] = "?";
+        if (peer.ss_family == AF_INET) {
+          const auto& v4 = reinterpret_cast<const sockaddr_in&>(peer);
+          const auto* b = reinterpret_cast<const uint8_t*>(&v4.sin_addr);
+          snprintf(where, sizeof where, "%u.%u.%u.%u:%u", b[0], b[1], b[2], b[3], ntohs(v4.sin_port));
+        } else if (peer.ss_family == AF_INET6) {
+          snprintf(where, sizeof where, "[ipv6]:%u",
+                   ntohs(reinterpret_cast<const sockaddr_in6&>(peer).sin6_port));
+        }
+        ILOG(kMissing, "net: %s outcome %s -> %d", ::idroid::g_exe_path, where, value);
+      }
+    }
+  }
   return option_result(a, value ? d::err(value) : 0, n);
 }
 
@@ -4241,6 +4284,15 @@ Sys resolve4(const uint64_t* a) {
   // queries) is Android's answer to respect, not a cue to retry over UDP.
   if (!used_android_dns) {
     resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+  }
+  // --log missing: every name the guest asks for and what came back. A guest that reports no
+  // internet while these keep answering never had a name problem; one whose names come back empty
+  // never had a route problem.
+  static std::atomic<unsigned> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+    const int shown = static_cast<int>(std::min<size_t>(a[5], 64));
+    ILOG(kMissing, "net: dns %.*s -> %zu address bytes via %s", shown, name, out_len,
+         used_android_dns ? "android" : "resolv.conf");
   }
   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
   if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
