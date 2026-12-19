@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "darwin.h"
+#include "log.h"
 #include "path.h"
 #include "network_route.h"
 #include "proc.h"
@@ -97,7 +98,42 @@ uint32_t ipv4_source(uint32_t destination) {
   return ok ? src.sin_addr.s_addr : 0;
 }
 
+// The network the panel joined for an accessory - a Wi-Fi Direct group the phone is a client of -
+// is where the guest's Wi-Fi really is, but it is not Android's default network: network_route()
+// and the host's own source address describe the phone's network instead, so the guest would see a
+// link the car is not on and never dial the endpoint the car named. While the panel publishes that
+// group in accessory-if, it is what en0 reports.
+bool accessory_link(NetIfInfo* out) {
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../accessory-if", path::root());
+  FILE* f = fopen(file, "r");
+  if (!f) return false;
+  char line[128] = {};
+  const size_t n = fread(line, 1, sizeof line - 1, f);
+  fclose(f);
+  if (!n) return false;
+  unsigned a = 0, b = 0, c = 0, d = 0, prefix = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0;
+  if (sscanf(line, "%u.%u.%u.%u %u %u.%u.%u.%u", &a, &b, &c, &d, &prefix,
+             &g1, &g2, &g3, &g4) != 9) {
+    return false;
+  }
+  const uint8_t addr[4] = {static_cast<uint8_t>(a), static_cast<uint8_t>(b),
+                           static_cast<uint8_t>(c), static_cast<uint8_t>(d)};
+  const uint8_t gw[4] = {static_cast<uint8_t>(g1), static_cast<uint8_t>(g2),
+                         static_cast<uint8_t>(g3), static_cast<uint8_t>(g4)};
+  memcpy(&out->addr, addr, 4);
+  const uint32_t shift = prefix >= 32 ? 0 : 32 - prefix;
+  out->mask = htonl(prefix == 0 ? 0 : 0xffffffffu << shift);
+  memcpy(&out->gateway, gw, 4);
+  out->has_default = out->gateway != 0;
+  ILOG(kMissing, "net: en0 is the accessory group %u.%u.%u.%u/%u gw %u.%u.%u.%u", a, b, c, d,
+       prefix, g1, g2, g3, g4);
+  return out->addr != 0;
+}
+
 NetIfInfo net_if_info() {
+  NetIfInfo carried;
+  if (accessory_link(&carried)) return carried;
   const auto route = network_route();
   if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
   NetIfInfo info{route.addr};

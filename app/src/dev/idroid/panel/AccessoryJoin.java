@@ -206,6 +206,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     }
 
     private void release() {
+        new File(home, "accessory-if").delete();
         if (group != null) {
             group.close();
             group = null;
@@ -293,6 +294,15 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
                 + (self == null ? "-" : self.getHostAddress())
                 + " owner=" + (owner == null ? "-" : owner.getHostAddress())
                 + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress()));
+        // en0's report follows this group while it is held: see kernel/bsd_if.cpp accessory_link().
+        try (java.io.FileWriter out = new java.io.FileWriter(new File(home, "accessory-if"))) {
+            out.write(new String(groupIpv4 == null ? new byte[4] : groupIpv4,
+                    java.nio.charset.StandardCharsets.ISO_8859_1).isEmpty() ? "" :
+                    (groupIpv4[0] & 255) + "." + (groupIpv4[1] & 255) + "." + (groupIpv4[2] & 255)
+                            + "." + (groupIpv4[3] & 255) + " " + groupPrefix + " "
+                            + (groupOwner == null ? "0.0.0.0" : groupOwner.getHostAddress()));
+        } catch (IOException | RuntimeException ignored) {
+        }
         File seen = new File(home, "accessory-seen");
         try {
             if (!seen.isFile() || !seen.setLastModified(System.currentTimeMillis())) seen.createNewFile();
