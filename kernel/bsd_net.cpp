@@ -905,6 +905,10 @@ uint32_t default_host_ifindex() {
 // host interface while secondary host interfaces preserve distinct indices across round trips.
 uint32_t guest_ifindex_to_host(uint32_t gif) {
   if (gif == 0 || gif == 1) return gif;
+  // While the accessory's network is published it is the Wi-Fi the guest is on: en0 is that
+  // interface, both where the guest's sockets bind and which addresses it lists for en0.
+  const uint32_t accessory = trap::accessory_index();
+  if (accessory > 1 && gif == kInterfaceIndex) return accessory;
   const uint32_t h_en0 = default_host_ifindex();
   if (gif == kInterfaceIndex) return h_en0;
   if (h_en0 > 1 && gif == h_en0) return kInterfaceIndex;
@@ -915,7 +919,8 @@ uint32_t host_ifindex_to_guest(uint32_t hif) {
   if (hif == 0 || hif == 1) return hif;
   // The accessory's own interface answers as en0 while a session holds it: it is the Wi-Fi the
   // guest is on, and the host's number for it means nothing inside the guest.
-  const uint32_t accessory = trap::g_accessory_host_index.load(std::memory_order_acquire);
+  uint32_t accessory = trap::accessory_index();
+  if (!accessory) accessory = trap::g_accessory_host_index.load(std::memory_order_acquire);
   if (accessory > 1 && hif == accessory) return kInterfaceIndex;
   const uint32_t h_en0 = default_host_ifindex();
   if (h_en0 > 1) {

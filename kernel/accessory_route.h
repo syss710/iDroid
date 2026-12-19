@@ -26,6 +26,7 @@
 #include <cstring>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 
 #include "path.h"
 #include "log.h"
@@ -72,6 +73,39 @@ inline void accessory_note_send(int fd, const void* p, size_t n) {
 inline constexpr size_t kRouteRecord = 63;
 inline constexpr size_t kRouteName = 36;
 inline constexpr int kRouteAnswerMs = 1000;
+
+// The record the panel publishes names the interface the accessory's network is on, and it is
+// rewritten withdrawn when the panel lets go, so the file is the truth about whether one is in
+// use. Reading it is one small file: cache it long enough to keep per-syscall callers cheap and
+// short enough that a session starting or ending is seen at once.
+inline uint32_t accessory_index() {
+  static std::atomic<uint32_t> cached{0};
+  static std::atomic<int64_t> when{0};
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  if (now - when.load(std::memory_order_relaxed) < 1000)
+    return cached.load(std::memory_order_relaxed);
+  when.store(now, std::memory_order_relaxed);
+  uint32_t index = 0;
+  char file[path::kMax + 32];
+  if (snprintf(file, sizeof file, "%s/../accessory-route", path::root()) <
+      static_cast<int>(sizeof file)) {
+    int published = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (published >= 0) {
+      unsigned char record[kRouteRecord];
+      const ssize_t n = read(published, record, sizeof record);
+      close(published);
+      if (n == static_cast<ssize_t>(kRouteRecord) && !memcmp(record, "IDR1", 4)) {
+        memcpy(&index, record + 23, sizeof index);
+        index = ntohl(index);
+      }
+    }
+  }
+  cached.store(index, std::memory_order_relaxed);
+  return index;
+}
+
 
 inline bool route_own_address(const sockaddr_storage& s) {
   if (s.ss_family == AF_INET) {
