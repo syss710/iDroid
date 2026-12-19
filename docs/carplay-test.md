@@ -393,3 +393,33 @@ x 差一成（2086 对 2312），y 恰好相等（948 就是画面高度）。�
 
 - 手机上的 `adb shell input tap` 会让 adbd 连着卡死（截图 0 字节、`shell` 超时），要模拟点击得在车机上做。
 - 手机无线 adb 在会话期间会掉（手机加入车机热点后不在原网段）。稳定的接法是把手机插在一台机器上用 USB，再让那台机器的 adb server 对外监听（`adb -a nodaemon server start`），外面用 `ADB_SERVER_SOCKET=tcp:<ip>:5037` 连它——这样 CarPlay 换网也不影响调试。
+
+## 11. 会话期间客体没有互联网（2026-12-19）
+
+现象：CarPlay 连着的时候，客体的 App 上不了网 —— Safari 直接说"尚未接入互联网"，网易云、高德也只能用缓存。
+
+### 根因
+
+`kernel/accessory_route.h` 的 `accessory_send_route()` 对**任何** UDP 目的地都做了 `IP_UNICAST_IF` 到车机接口。原本的想法是"会话期间客体的 Wi-Fi 就是车机那条网，所以它的数据报都从那里出去"，但 DNS 也是数据报：查询被送到一台不回答任何东西的车机，于是会话期间客体解析不到任何域名。
+
+这个坑是我们自己挖的：参考分支（PR #1370）没有把 en0 换成车机接口，所以不会有；但它的 airplayd 也解析不出车机链路的本地地址，会话走不完。我们为了让会话真正建立（`9aa9245`）把 en0 指成车机接口，普通流量才跟着上了车机那条路。
+
+### 改法
+
+只让"属于车机链路"的数据报走车机网络：多播（224/4、239/8、ff00::/8，mDNS 发现靠它）和车机接口自己子网内的地址；其余一律走手机的默认网络。子网用 `getifaddrs` 从宿主视角取，缓存 5 秒。这和真机行为一致：iPhone 连着车机 Wi-Fi 时，只有 AirPlay 那条会话在车上，其它流量走蜂窝。
+
+### 怎么确认
+
+新增了三行日志（都在 `--log missing` 下，各有上限）：
+
+```
+net: en0 addr=10.86.151.247 mask=255.255.255.240 router=10.86.151.248 default=1 (network-v4, accessory=23)
+net: dns <名字> -> N address bytes via android
+net: <程序> outcome <ip>:<端口> -> <errno>
+```
+
+第一行是 iOS 判断"网络是否在线"的全部输入；第二行是域名解析走没走通；第三行是连接最终的结果（0 就是成功）。修好之后车上实测：高德、geod 都有 `outcome …:443 -> 0`。
+
+### 一个操作上的坑
+
+`adb install -r` 之后应用进程**不一定**会重启，`am start` 会回答 "delivered to currently running top-most instance"，此时跑的还是旧内核。改完内核要 `am force-stop` 再 `am start`，否则你测的是上一版——这次就因为这一点误判了一轮。
