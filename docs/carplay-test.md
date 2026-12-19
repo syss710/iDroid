@@ -577,3 +577,23 @@ xcertplay-usb: Wi-Fi P2P create rejected code=2 reason=Wi-Fi P2P is busy
 
 1. **面板补 `WifiP2pManager` 加入**：`discoverPeers` 按 SSID 里的设备名认出 GO，再 `connect` 成 P2P 客户端。这条路与组叫什么名字无关，是唯一确定能走通的。
 2. 让 DiPlay 回到 SoftAP 形态（随机名 SSID 那套），现有 `WifiNetworkSpecifier` 路径直接可用。
+
+### 16.3 Wi-Fi Direct 客户端加入：做到了哪一步（2026-12-19 夜）
+
+面板补了 `AccessoryP2p`：SSID 以 `DIRECT-` 开头时不再走 `WifiNetworkSpecifier`，而是 `WifiP2pManager` 加入成客户端（`discoverPeers` 按 SSID 里的设备名认 GO → `connect`，`groupOwnerIntent=0`），拿到 DHCP 地址后把 `p2p0` 的地址报给客体。**这一步确实成功过一次**：
+
+```
+19:44:06 carplay p2p joined iface=p2p0 self=192.168.49.16 owner=192.168.49.1
+车机:    reportedP2pClients=1
+手机:    p2p0 = 192.168.49.16/24
+```
+
+但同一轮里车机 `tcpAccepted=0`、`accessory-seen` 没更新——客体没有发起 AirPlay。为此在 `WifiLink` 里加了一条兜底：P2P 组没有 `LinkProperties` 可交（`LinkAddress` 的构造器在 API 37 是隐藏的），就把 `p2p0` 的 IPv4 与前缀、加上 GO 地址作为网关报给客体，让它的 `wifid` 认为自己已经在车机那张网上。
+
+反复验证时暴露的几件环境事实，值得记住：
+
+- **DiPlay 大约每 35 秒换一个组名重建组**（`DIRECT-dp44fbf1327e80-rUYe` → `-SsfK` → `-yToR` …）。每次重建都会重新发 0x4301，所以面板必须避免"每条新消息就拆掉重来"：现在只要已经在这个组里，后续消息一律忽略（`AccessoryJoin.start` 的 `held.group.joined()` 判断）。
+- **缓存 GO 地址立刻 `connect` 有效但不稳**：新建组后马上 connect 有时会与 discoverPeers 抢（`discoverPeers failed reason=2`，P2P busy），所以重试改成 2.5 秒节流而不是一次性。
+- **手机蓝牙被重启后，面板必须重启**才会重新注册 SDP（`Incoming RFCOMM listening` / `Published 2d8d2466-…`），否则车机那边一直是 `Bluetooth connect failed … failureClass=BluetoothSocket`。
+- 每次重装面板 APK 都会断开与车机的连接，而 DiPlay 不会立刻重试：要在它界面上按一次「连接手机」（或「选择 iPhone」重选一次）才会重新发起。
+- same-LAN 模式下 DiPlay 的 Bonjour 仍绑在它自己的 P2P 接口上（`wireless Bonjour services started mode=interface iface=p2p0`、`bind=fe80::fc68:daff:febe:2825`），所以客体的 mDNSResponder 看不到 `_airplay._tcp`；这条与 16.1 里那个不可达的 IPv6 端点是同一个根：它广播的是自己那张组的地址。
