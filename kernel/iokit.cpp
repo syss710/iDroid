@@ -3247,7 +3247,7 @@ VirtualTouch g_virtual_touch;
 void attach_display_uuid(const std::string& uuid) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   for (auto& node : g_nodes) {
-    if (node.name != "touchscreen") continue;
+    if (node.name != "carplaytouch") continue;
     Value value;
     value.t = Value::kString;
     value.s = uuid;
@@ -3258,7 +3258,7 @@ void attach_display_uuid(const std::string& uuid) {
       replaced = true;
     }
     if (!replaced) node.props.dict.emplace_back("displayUUID", std::move(value));
-    logf("iokit: touchscreen displayUUID=%s", uuid.c_str());
+    logf("iokit: carplaytouch displayUUID=%s", uuid.c_str());
     return;
   }
 }
