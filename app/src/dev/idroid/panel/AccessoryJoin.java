@@ -37,6 +37,15 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private Network network;
     private LinkProperties link;
     private AccessoryRoute route;
+    // A network held for a session that has stopped talking is let go, whatever the Bluetooth
+    // link does about it: the phone belongs back on its own network, and nothing here should
+    // need the app to be restarted to get it there.
+    private final Runnable watchdog = new Runnable() {
+        @Override public void run() {
+            if (current != AccessoryJoin.this) return;
+            if (!releaseIfIdle(120000)) main.postDelayed(this, 30000);
+        }
+    };
 
     private AccessoryJoin(Context context, String ssid, boolean open, InetAddress endpoint, int port) {
         this.home = context.getFilesDir();
@@ -72,6 +81,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         // A network the head unit named is the only way to reach it, so it is joined even where
         // the phone's own Wi-Fi cannot stay up beside it.
         join.lease.start(ssid, psk == null ? "" : psk, endpoint != null);
+        join.main.postDelayed(join.watchdog, 60000);
     }
 
     // The network iOS is on while a join is active, or null when Android's own is.

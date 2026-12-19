@@ -464,15 +464,12 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
-	// The car's own touch screen, as the head unit's AirPlay transport describes it: an external
-	// HID device of that transport, not a built-in sensor, so the HID event system attaches it at
-	// enumeration with the panel's sensor left alone. Its display is named later, when a session
-	// creates the device and says which display its contacts belong to.
-	services = append(services, hidService(id, "carplaytouch", "CarPlay Touchscreen", 0x0D, 0x04, vDict{
-		{"Built-In", vBool(false)},
-		{"Transport", vStr("AirPlay")},
+	// The car's own touch screen: the panel's sensor's shape, which the HID event system
+	// attaches, plus the display a wireless session streams to - named, because iOS decides
+	// which display a service drives when it registers the service, before any session exists.
+	services = append(services, hidService(id, "carplaytouch", "Touchscreen", 0x0D, 0x04, vDict{
 		{"DisplayIntegrated", vBool(true)},
-		{"ReportInterval", vNum(16666)},
+		{"displayUUID", vStr(carplayDisplayUUID)},
 	}))
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The motion sensors: the phone's (a watch's are not fed by anything yet).
@@ -791,9 +788,13 @@ func makeRegistry(devicetree, out string, camera bool) error {
 	return os.WriteFile(out, serializeRegistry(nodeValue(reg)), 0o644)
 }
 
+// The display a wireless CarPlay session streams to, as CarPlay's sender names it when it asks
+// for a touch device. The same for every session, so the device can be declared with it.
+const carplayDisplayUUID = "b7e6c5a0-1111-4000-8000-000000000001"
+
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "10\n"
+const registryVersion = "12\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

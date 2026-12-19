@@ -1151,7 +1151,34 @@ void configure_platform() {
   }
 }
 
+struct HidService {
+  int node = -1;
+  uint32_t usage_page = 0, usage = 0;  // PrimaryUsagePage, PrimaryUsage: which of the host's events it reports
+  uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
+  uint32_t notify_port = 0;      // the client's receive right, by name
+  uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
+  uint32_t pointer_buttons = 0;
+};
+
+// The services with a client, and their event queues, in the arena every guest process shares:
+// the process that maps a queue (backboardd) is not the one that fills it (a session's sender),
+// and a queue in one process's memory is one the other cannot see. -- held across processes.
+constexpr uint32_t kMaxHidServices = 24;
+struct HidTable {
+  shm::Lock lock;
+  std::atomic<uint32_t> count{0};
+  HidService services[kMaxHidServices];
+};
+HidTable* g_hid_table = nullptr;
+struct HidHold {  // the arena's lock: every guest process shares the table
+  HidHold() { g_hid_table->lock.lock(); }
+  ~HidHold() { g_hid_table->lock.unlock(); }
+};
+uint32_t hid_count() { return g_hid_table ? g_hid_table->count.load(std::memory_order_acquire) : 0; }
+HidService* hid_at(uint32_t i) { return &g_hid_table->services[i]; }
+
 void load() {
+  if (!g_hid_table) g_hid_table = shm::make<HidTable>();  // once, in the process every other forks from
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
   if (g_loaded.load(std::memory_order_relaxed)) return;
@@ -2272,16 +2299,7 @@ constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
 // takes a phone that gives none for one at silent.
 constexpr uint32_t kUsagePageTelephony = 0x0B, kUsageTelephonyPhone = 0x01, kUsageRinger = 0x2E;
 
-struct HidService {
-  int node = -1;
-  uint32_t usage_page = 0, usage = 0;  // PrimaryUsagePage, PrimaryUsage: which of the host's events it reports
-  uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
-  uint32_t notify_port = 0;      // the client's receive right, by name
-  uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
-  uint32_t pointer_buttons = 0;
-};
-std::mutex g_hid_lock;
-std::vector<HidService> g_hid;   // the services with a client
+
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
@@ -2299,29 +2317,33 @@ std::vector<PointerButtons> g_pointer_buttons;  // only connections holding phys
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
-  for (auto& h : g_hid)
-    if (h.node == node) return &h;
+  for (uint32_t i = 0, n = hid_count(); i < n; ++i)
+    if (hid_at(i)->node == node) return hid_at(i);
   HidService h;
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
-  g_hid.push_back(h);
-  return &g_hid.back();
+  const uint32_t i = g_hid_table->count.load(std::memory_order_acquire);
+  if (i >= kMaxHidServices) return nullptr;
+  *hid_at(i) = h;
+  g_hid_table->count.store(i + 1, std::memory_order_release);
+  return hid_at(i);
 }
 
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
-  for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage && g_nodes[h.node].name != "carplaytouch")
-      return &h;
+  for (uint32_t i = 0, n = hid_count(); i < n; ++i)
+    if (hid_at(i)->usage_page == page && hid_at(i)->usage == usage &&
+        g_nodes[hid_at(i)->node].name != "carplaytouch")
+      return hid_at(i);
   return nullptr;
 }
 
 // The head unit's touch screen, declared with the CarPlay display it drives. Its contacts are
 // the car's, and they go to this service so the guest puts them on that display.
 HidService* carplay_touch_service() {
-  for (const char* wanted : {"carplayscreen", "carplaytouch"}) {
-    for (auto& h : g_hid)
-      if (g_nodes[h.node].name == wanted) return &h;
+  for (const char* wanted : {"carplaytouch", "carplayscreen"}) {
+    for (uint32_t i = 0, n = hid_count(); i < n; ++i)
+      if (g_nodes[hid_at(i)->node].name == wanted) return hid_at(i);
     for (size_t i = 0; i < g_nodes.size(); ++i)
       if (g_nodes[i].name == wanted) return hid_service(static_cast<int>(i));
   }
@@ -2815,8 +2837,10 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
     g_latest_motion->time_ns = time_ns ? time_ns : now_ns();
     g_latest_motion->event = e;
   }
-  for (auto& h : g_hid)
+  for (uint32_t hi = 0, hn = hid_count(); hi < hn; ++hi) {
+    HidService& h = *hid_at(hi);
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
+  }
 }
 
 // The host's motion sensors: their services' usages and the events they report.
@@ -2975,7 +2999,7 @@ void panel_key(uint32_t key, bool down) {
 }
 
 void input_from_host(const hostlink::Input& in) {
-  std::lock_guard<std::mutex> hold(g_hid_lock);
+  HidHold hold;
   if (in.kind == hostlink::Input::kDisconnected) {
     for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
       it->second.erase(in.source);
@@ -3224,7 +3248,7 @@ void* deliver_buttons(void*) {
       shm::wait(&g_buttons->changed, seen, -1);
       continue;
     }
-    std::lock_guard<std::mutex> hold(g_hid_lock);
+    HidHold hold;
     if (auto* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
       enqueue_key(*d, kUsagePageConsumer, 0x40, report.down, report.timestamp);
   }
@@ -3244,8 +3268,58 @@ VirtualTouch g_virtual_touch;
 // iOS asks a HID service which display it drives before it uses its contacts
 // ("IOKit property displayUUID of touchscreen: not found" in the log). The head unit names that
 // display when it asks for the device, so the property is set on the service the contacts go to.
+// IOKit interest notifications, for every service rather than only the battery: a client that
+// holds one is told when a service's properties change, which is how a HID device learns which
+// display its contacts belong to after the session named it.
+struct ServiceInterest {
+  int node;
+  uint64_t notifier;
+  uint64_t refs[8];
+};
+std::mutex g_interest_lock;
+std::vector<ServiceInterest> g_service_interests;
+
+struct __attribute__((packed)) InterestBody {
+  uint32_t content_size, notification_type;
+  uint64_t refs[8];
+  uint32_t message;
+  uint64_t argument;
+};
+static_assert(sizeof(InterestBody) == 84);
+
+uint64_t add_service_interest(int node, uint32_t port, const uint64_t refs[8]) {
+  uint64_t notifier = ipc::io_interest_create(port, static_cast<uint64_t>(node));
+  if (!notifier) return 0;
+  ServiceInterest entry{};
+  entry.node = node;
+  entry.notifier = notifier;
+  memcpy(entry.refs, refs, sizeof entry.refs);
+  std::lock_guard<std::mutex> guard(g_interest_lock);
+  g_service_interests.push_back(entry);
+  return notifier;
+}
+
+void notify_service_interest(int node, uint32_t message) {
+  std::vector<ServiceInterest> list;
+  {
+    std::lock_guard<std::mutex> guard(g_interest_lock);
+    for (const auto& i : g_service_interests)
+      if (i.node == node) list.push_back(i);
+  }
+  for (const auto& i : list) {
+    InterestBody body{};
+    body.content_size = sizeof body.message + sizeof body.argument;
+    body.notification_type = 160;  // kIOServiceMessageNotificationType
+    memcpy(body.refs, i.refs, sizeof body.refs);
+    body.message = message;
+    ipc::io_interest_notify(i.notifier, 53 /*kOSNotificationMessageID*/, &body, sizeof body);
+  }
+  if (!list.empty())
+    ILOG(kMissing, "IOKit interest %s told %zu", g_nodes[node].name.c_str(), list.size());
+}
+
 void attach_display_uuid(const std::string& uuid) {
-  std::lock_guard<std::mutex> hold(g_hid_lock);
+  HidHold hold;
   for (auto& node : g_nodes) {
     if (node.name != "carplaytouch") continue;
     Value value;
@@ -3259,6 +3333,8 @@ void attach_display_uuid(const std::string& uuid) {
     }
     if (!replaced) node.props.dict.emplace_back("displayUUID", std::move(value));
     logf("iokit: carplaytouch displayUUID=%s", uuid.c_str());
+    const int index = static_cast<int>(&node - g_nodes.data());
+    notify_service_interest(index, 0xe0000130u /* kIOMessageServicePropertyChange */);
     return;
   }
 }
@@ -3291,7 +3367,7 @@ bool touch_screen_maxima(const std::string& d, uint32_t* max_x, uint32_t* max_y)
 int32_t touch_screen_report(const std::string& report) {
   HidService* panel;
   {
-    std::lock_guard<std::mutex> hold(g_hid_lock);
+    HidHold hold;
     panel = carplay_touch_service();
     if (!panel) panel = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
   }
@@ -3341,7 +3417,7 @@ int32_t touch_screen_report(const std::string& report) {
     // The same clamp the panel's own contacts go through: a fraction of the panel.
     const float nx = static_cast<float>(x) / static_cast<float>(mx);
     const float ny = static_cast<float>(y) / static_cast<float>(my);
-    std::lock_guard<std::mutex> hold(g_hid_lock);
+    HidHold hold;
     bool& down = g_virtual_touch.down[finger];
     if (touching && !down) {
       down = true;
@@ -3400,6 +3476,9 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
           put("DisplayIntegrated", yes(false));
           if (!uuid.empty()) put("displayUUID", str(uuid));
           int device = publish_hid_device(std::move(props), "carplayscreen");
+          // The service the event system attached is the one whose contacts are used, so it is
+          // the one told which display they belong to.
+          if (!uuid.empty()) attach_display_uuid(uuid);
           ILOG(kMissing, "virtual touch screen %ux%u display=%s device=%d", max_x, max_y,
                uuid.c_str(), device);
         }
@@ -3647,6 +3726,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.reply_notifier = notifier;
           return true;
         }
+      }
+      if (node >= 0 && type == "IOGeneralInterest") {
+        uint64_t notifier = add_service_interest(node, rq.ports[0], refs);
+        if (!notifier) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        out.ports.push_back(0);
+        out.reply_notifier = notifier;
+        return true;
       }
       out.ports.push_back(iterator_port({}));
       return true;
@@ -3904,16 +3993,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       // The event queue.
-      std::lock_guard<std::mutex> hold(g_hid_lock);
+      HidHold hold;
       HidService* h = hid_service(c.node);
       if (!h->queue) {
-        uint64_t addr = 0;
-        if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+        // Which services the event system attaches decides what a device can deliver, and the
+        // list is short enough to be worth having in the log.
+        static std::mutex told_lock;
+        static std::vector<std::string> told;
+        const std::string name = g_nodes[c.node].name;
+        bool first = false;
+        {
+          std::lock_guard<std::mutex> guard(told_lock);
+          first = std::find(told.begin(), told.end(), name) == told.end();
+          if (first) told.push_back(name);
+        }
+        if (first) logf("iokit: HID service '%s' attached by %s", name.c_str(), ::idroid::g_exe_path);
+      }
+      if (!h->queue) {
+        // From the shared arena: the guest maps none of it, and the process that later fills the
+        // queue need not be this one.
+        auto* queue = static_cast<uint32_t*>(shm::alloc(kHidQueueBytes));
+        if (!queue) {
           out.ret = kIOReturnNoMemory;
           return true;
         }
-        h->queue = reinterpret_cast<uint32_t*>(addr);
-        h->queue[0] = kHidQueueSize;
+        queue[0] = kHidQueueSize;
+        h->queue = queue;
       }
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
@@ -3924,7 +4029,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
-        std::lock_guard<std::mutex> hold(g_hid_lock);
+        HidHold hold;
         hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
       }
       return true;
@@ -3998,7 +4103,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
       } else if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
-        std::lock_guard<std::mutex> hold(g_hid_lock);
+        HidHold hold;
         HidService* h = hid_service(node);
         if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
           pthread_t reader;
@@ -4595,7 +4700,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             q.e.usage_page = kUsagePageTelephony;
             q.e.usage = kUsageRinger;
             {
-              std::lock_guard<std::mutex> hold(g_hid_lock);
+              HidHold hold;
               q.e.down = g_ringer_on;
             }
             if (ool_addr && ool_out) {
