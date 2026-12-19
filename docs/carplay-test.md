@@ -597,3 +597,25 @@ xcertplay-usb: Wi-Fi P2P create rejected code=2 reason=Wi-Fi P2P is busy
 - **手机蓝牙被重启后，面板必须重启**才会重新注册 SDP（`Incoming RFCOMM listening` / `Published 2d8d2466-…`），否则车机那边一直是 `Bluetooth connect failed … failureClass=BluetoothSocket`。
 - 每次重装面板 APK 都会断开与车机的连接，而 DiPlay 不会立刻重试：要在它界面上按一次「连接手机」（或「选择 iPhone」重选一次）才会重新发起。
 - same-LAN 模式下 DiPlay 的 Bonjour 仍绑在它自己的 P2P 接口上（`wireless Bonjour services started mode=interface iface=p2p0`、`bind=fe80::fc68:daff:febe:2825`），所以客体的 mDNSResponder 看不到 `_airplay._tcp`；这条与 16.1 里那个不可达的 IPv6 端点是同一个根：它广播的是自己那张组的地址。
+
+### 16.4 P2P 客户端加入已经稳定，剩下的在客体里（2026-12-19 深夜）
+
+`WifiNetworkSuggestion` + 按接口索引钉端点之后，Wi-Fi Direct 那条路**可以稳定复现加入**了：
+
+```
+20:06:14 carplay suggest: ssid=DIRECT-… status=0          ← 系统接受建议
+20:08:16 carplay p2p connect accepted
+20:08:16 carplay p2p joined iface=p2p0 self=192.168.49.16 owner=192.168.49.1 endpoint=192.168.49.1
+车机:    reportedP2pClients=1                              ← 它看到我们进组了
+```
+
+（顺带纠正一处长期误读：`radio.log` 里 SSID 的中文/占位脱敏让我一度以为见过 `HROOBK-…`、`GSMVZJ-…` 这些"非 DIRECT- 名字"。加了 `carplay route: ssid=… hex=…` 之后按 hex 一解，真名一直是 `DIRECT-<devicename>-<4 字符>`；18:34 那次能连上是因为那次的车机用的是自定义组名（软 AP 形态）。判断分支永远以 hex 为准。）
+
+**但客体仍然不发起。** 此时车机界面停在「设备已连接，正在等待 CarPlay 会话和第一帧画面」，手机侧 `files/ikernel.log` 里 `192.168.49.` 出现次数是 **0**——客体连一个包都没往 P2P 网段发。
+
+两条新事实：
+
+1. **客体的 mDNS 根本不问 `_airplay._tcp`。** 内核本来就有 `mdns send len=…` 日志（只记前 64 字节）。全部 19 条查询都是 `_companion-link._tcp.local` 与 `_rdlink._tcp.local`。所以「合成 `_airplay._tcp` 应答喂给客体」不是缺的那一步，别照这个方向写代码。
+2. **`carkitd`/`airplayd` 没有输出。** 用 `files/ikernel.args`（面板的调试入口，每行一个 ikernel 参数，不需要重编）打开 `--stderr-for carkitd,airplayd,caraccessoryd` 后重启，日志里只有 `iokit: HID service 'carplaytouch' attached by /usr/bin/backboardd`，两个守护进程一行都没有——说明它们在这条会话里没有被启动或没有走到需要它们的地方。
+
+下一步的两个方向：查 launchd 里那两个守护进程是否真的被加载（fwprep 的启用/裁剪是否在这台机器上生效，`launchdPruneVersion`），以及在客体的「设置 → 通用 → 车载 CarPlay」里看车机是否被列出——这一步只能在 guest 界面里点，需要能操作 iOS 侧的手。
