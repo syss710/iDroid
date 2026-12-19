@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 
 #include "path.h"
 #include "log.h"
@@ -147,9 +148,44 @@ inline void note_accessory_activity() {
   mark_accessory_seen();
 }
 
-inline void note_accessory_send(int fd) {
+inline void note_accessory_send(int fd, long bytes) {
   if (fd < 0 || fd >= static_cast<int>(kAccessoryFds) || !g_accessory_fd[fd]) return;
   note_accessory_activity();
+  // What the guest hands the link, once a second: the car's own counters say what arrived, and
+  // the difference between the two is where a picture stops for a moment and then catches up.
+  // Datagrams rather than bytes are the picture's cadence - one frame is a burst of them.
+  struct Pace {
+    std::mutex lock;
+    uint64_t datagrams = 0, bytes = 0, since = 0, worst_us = 0, gaps = 0, last = 0;
+  };
+  static Pace pace;
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000;
+  uint64_t datagrams = 0, sent = 0, worst = 0, over = 0, span = 0;
+  {
+    std::lock_guard<std::mutex> hold(pace.lock);
+    if (!pace.since) pace.since = now;
+    ++pace.datagrams;
+    if (bytes > 0) pace.bytes += static_cast<uint64_t>(bytes);
+    if (pace.last && now > pace.last) {
+      const uint64_t gap = now - pace.last;
+      if (gap > pace.worst_us) pace.worst_us = gap;
+      if (gap >= 100000) ++pace.gaps;  // a hundred milliseconds with nothing sent
+    }
+    pace.last = now;
+    if (now - pace.since >= 1000000) {
+      datagrams = pace.datagrams, sent = pace.bytes, worst = pace.worst_us, over = pace.gaps;
+      span = now - pace.since;
+      pace.datagrams = pace.bytes = pace.worst_us = pace.gaps = 0;
+      pace.since = now;
+    }
+  }
+  if (datagrams && ::idroid::log_on(::idroid::Log::kFrames))
+    ::idroid::logf("accessory: %llu datagrams, %llu bytes in %llu ms, quiet max %llu ms, %llu over 100 ms",
+                   (unsigned long long)datagrams, (unsigned long long)sent,
+                   (unsigned long long)(span / 1000), (unsigned long long)(worst / 1000),
+                   (unsigned long long)over);
 }
 
 

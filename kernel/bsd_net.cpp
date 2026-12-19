@@ -4506,7 +4506,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       // A datagram that left for the accessory is the session using its network: the panel
       // holds the network on this evidence, and a still screen sends only the sender's probing.
-      if (r > 0) note_accessory_send(fd);
+      if (r > 0) note_accessory_send(fd, r);
       *out = e ? Sys::fail(e) : lo_sent(addr, dgram, r, a[2]);
       return true;
     }

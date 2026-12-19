@@ -26,6 +26,9 @@ inline uint64_t micros_now() {
 
 inline void frame_done(uint64_t micros) {
   static uint64_t count = 0, since = 0, total = 0, worst = 0;
+  // The cadence the car is handed, not just the rate: a second that holds thirty frames can still
+  // hold a hole in them, and a hole is what a picture that stops and catches up is made of.
+  static uint64_t last = 0, gap_worst = 0, gaps_over = 0;
   if (!log_on(Log::kFrames)) return;
   const uint64_t now = micros_now();
   // The car's last contact and the frame that carries it: the part of the delay the guest owns,
@@ -44,11 +47,18 @@ inline void frame_done(uint64_t micros) {
   ++count;
   total += micros;
   worst = std::max(worst, micros);
+  if (last) {
+    const uint64_t gap = now - last;
+    gap_worst = std::max(gap_worst, gap);
+    if (gap >= 50000) ++gaps_over;
+  }
+  last = now;
   if (now - since < 1000000) return;
-  logf("vt: %llu frames in %llu ms, %llu us each, worst %llu us", (unsigned long long)count,
-       (unsigned long long)((now - since) / 1000), (unsigned long long)(total / count),
-       (unsigned long long)worst);
-  count = total = worst = 0;
+  logf("vt: %llu frames in %llu ms, %llu us each, worst %llu us, gap max %llu ms, %llu over 50 ms",
+       (unsigned long long)count, (unsigned long long)((now - since) / 1000),
+       (unsigned long long)(total / count), (unsigned long long)worst,
+       (unsigned long long)(gap_worst / 1000), (unsigned long long)gaps_over);
+  count = total = worst = gap_worst = gaps_over = 0;
   since = now;
 }
 
@@ -227,11 +237,17 @@ inline int64_t bridge(const uint64_t* a) {
   // Only a delivered Surface picture breaks the NV12 reference chain.
   // A rejected snapshot alone is not a reason to request another IDR.
   // A frame whose surface is drawn over while it is copied holds half of each picture: that is
-  // what a tear is from the inside. Counted rather than prevented for now - the lock that should
-  // hold the owner off waits for the host most of the time (see the surface lock line), so how
-  // often it does not is the number this needs.
+  // what a tear is from the inside. This seed only moves on a *CPU* write of the surface, so a
+  // count of zero here says nothing about the device drawing into it - which is what the screen's
+  // own surfaces get (they are worked on in place). Kept as the cheap half of the question; the
+  // wait in carplay_fallback is the half that names the device.
   uint64_t seed_before = 0, seed_after = 0;
   const bool seedable = iosurface::frame_seed(f.y, &seed_before);
+  // The copy the encoder takes is the window a tear lives in, and the wait before it only says
+  // the device was done when the read started. Hold the picture before the copy and look again
+  // after it (--log frames only; nothing about the frame is changed by watching it).
+  const bool watched = log_on(Log::kFrames);
+  if (watched) iosurface::frame_shadow(f.y, f.y_stride, f.height);
   if (!stream.submit(first, switching || f.force, [&](bool sync) {
         require_idr = sync;
         return avc::with_encoded(f.width, f.height, reinterpret_cast<const uint8_t*>(f.y), f.y_stride,
@@ -240,6 +256,7 @@ inline int64_t bridge(const uint64_t* a) {
                                    converted = stream.convert(annex, f, packet);
                                  }, planes);
       })) return fail("MediaCodec");
+  if (watched) iosurface::frame_moved(f.y, f.y_stride, f.height);
   if (seedable && iosurface::frame_seed(f.y, &seed_after) && seed_after != seed_before) {
     static uint64_t torn = 0, told = 0;
     ++torn;

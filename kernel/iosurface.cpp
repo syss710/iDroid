@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1620,6 +1621,52 @@ bool frame_seed(uint64_t addr, uint64_t* seed) {
   return carplay_lookup(addr, &id, seed);
 }
 
+// The two halves of the one question the lock cannot answer: the frame is copied twice, both
+// copies of the picture the encoder is about to take, and the second is compared with the first.
+// A difference is the device having drawn into the surface between the two - which is a tear in
+// the frame that was just encoded, and the same window the real copy sits in after it. Row by
+// row rather than byte by byte keeps it cheap (a stride-wide row each eighth row): a draw moving
+// through the surface cannot pass a band that wide unseen.
+static std::mutex g_shadow_lock;
+static std::vector<uint8_t> g_shadow;
+
+void frame_shadow(uint64_t y, uint64_t stride, uint64_t height) {
+  if (!y || !stride || !height || height > 4096 || stride * height > 64u << 20) return;
+  std::lock_guard<std::mutex> hold(g_shadow_lock);
+  g_shadow.resize(stride * height);
+  memcpy(g_shadow.data(), reinterpret_cast<const void*>(y), g_shadow.size());
+}
+
+void frame_moved(uint64_t y, uint64_t stride, uint64_t height) {
+  if (!y || !stride || !height) return;
+  uint64_t moved = 0, told = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_shadow_lock);
+    if (g_shadow.size() != stride * height) return;
+    for (uint64_t row = 0; row < height; row += 8)
+      if (memcmp(g_shadow.data() + row * stride, reinterpret_cast<const void*>(y + row * stride), stride))
+        ++moved;
+    static uint64_t frames = 0, moved_frames = 0, since = 0;
+    static bool have_since = false;
+    timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    const uint64_t now =
+        static_cast<uint64_t>(now_ts.tv_sec) * 1000000ull + static_cast<uint64_t>(now_ts.tv_nsec) / 1000;
+    if (!have_since) have_since = true, since = now;
+    ++frames;
+    if (moved) ++moved_frames;
+    if (now - since >= 1000000) {
+      moved = moved_frames, told = frames;
+      frames = moved_frames = 0;
+      since = now;
+    }
+  }
+  // Rows are counted per frame that held any; the line is under --log frames like the lock's.
+  if (told && log_on(Log::kFrames))
+    logf("vt: %llu copies moved under the encoder in %llu frames", (unsigned long long)moved,
+         (unsigned long long)told);
+}
+
 void carplay_encoded(uint64_t token) { (void)token; }
 
 bool carplay_scope(uint64_t mode) {
@@ -1649,13 +1696,50 @@ bool carplay_fallback(uint64_t y) {
   Local l;
   if (!local(id, &l)) return false;
   // The GPU is handed the guest's own pages (pages_for_gpu), so what it draws is in the memory
-  // the plane addresses point at: a surface it works on in place can still be read.
+  // the plane addresses point at: a surface it works on in place can still be read - once the
+  // command buffers drawing it are done. The copy that follows starts without another word, so
+  // a frame read while the device is at the surface holds half of each picture: the two halves
+  // of a tear. Ask for the pixels the way every other CPU reader here does (cpu_reads, the
+  // device's own lock), and count what the ask waited for - a wait that is never anything says
+  // the tear is not here.
   const bool on_gpu = word(l, kStOnGpu)->load();
+  if (!on_gpu) return true;
+  timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  cpu_reads(id);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  const uint64_t us =
+      static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000);
+  struct Times {
+    std::mutex lock;
+    uint64_t reads = 0, waited = 0, total_us = 0, worst_us = 0, since = 0;
+  };
+  static Times times;
   static bool told = false;
-  if (on_gpu && !told) {
+  if (!told) {
     told = true;
     logf("vt: reading a frame the GPU drew in place");
   }
+  const uint64_t now = static_cast<uint64_t>(t1.tv_sec) * 1000000ull + static_cast<uint64_t>(t1.tv_nsec) / 1000;
+  uint64_t reads = 0, waited = 0, total = 0, worst = 0, span = 0;
+  {
+    std::lock_guard<std::mutex> hold(times.lock);
+    if (!times.since) times.since = now;
+    ++times.reads;
+    if (us >= 100) ++times.waited;  // a hundred microseconds or more: the device was still at it
+    times.total_us += us;
+    times.worst_us = std::max(times.worst_us, us);
+    if (now - times.since >= 1000000) {
+      reads = times.reads, waited = times.waited, total = times.total_us, worst = times.worst_us;
+      span = now - times.since;
+      times.reads = times.waited = times.total_us = times.worst_us = 0;
+      times.since = now;
+    }
+  }
+  if (reads && log_on(Log::kFrames))
+    logf("vt: %llu frame reads waited %llu times in %llu ms, %.2f ms each, longest %.2f ms",
+         (unsigned long long)reads, (unsigned long long)waited, (unsigned long long)(span / 1000),
+         total / 1e3 / (reads ? reads : 1), worst / 1e3);
   return true;
 }
 

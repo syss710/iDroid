@@ -103,6 +103,10 @@ uint64_t carplay_token(uint64_t y, uint64_t uv, uint64_t y_stride, uint64_t uv_s
 // The seed of the surface holding the frame at this plane address. A copy whose seed changes
 // underneath it holds half of two pictures - what a tear looks like from inside.
 bool frame_seed(uint64_t addr, uint64_t* seed);
+// The frame's pixels, held from before the encoder's copy until after it: a second look that
+// differs from the first means the surface was drawn into while the frame was read.
+void frame_shadow(uint64_t y, uint64_t stride, uint64_t height);
+void frame_moved(uint64_t y, uint64_t stride, uint64_t height);
 void carplay_encoded(uint64_t token);
 bool carplay_fallback(uint64_t y);
 bool carplay_scope(uint64_t mode);
