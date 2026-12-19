@@ -13,8 +13,8 @@
 | 蓝牙：车机发现手机、iAP2 认证 | `Radio`/`ClassicSdp`/`Rfcomm` 把客体的控制器桥到本机射频 | 已有，见 [蓝牙](bluetooth.md) |
 | 用户确认后手机加入车机热点 | Android `WifiNetworkSpecifier`（仅本机用）或已连接的 Wi‑Fi | 本分支 |
 | Bonjour：车机公布 `_airplay._tcp`，手机解析 | `AccessoryDiscovery` 只在车机那张网络上浏览并解析 | 本分支 |
-| 会话控制与音视频 | iOS 自己发起；车机侧实现 AirPlay 接收 | **不在本分支** |
-| 车机显示 CarPlay 画面 | 客体把界面渲染到副屏，手机编码后发给车机 | **不在本分支** |
+| 会话控制与音视频 | iOS 自己发起；车机侧实现 AirPlay 接收 | 本分支（`guest/screen/vt_bridge.c` + `app/jni/avc_service.cpp`） |
+| 车机显示 CarPlay 画面 | 客体把界面渲染到副屏，手机编码后发给车机 | 本分支 |
 
 前四段接通之后，iOS 能发现车机、能解析到它的 AirPlay 端点、能把去往该端点的 TCP 连接放到车机那张网络上。画面与声音仍然出不去：没有上面最后一段，车机屏幕不会亮。
 
@@ -53,9 +53,28 @@
 
 ## 还没做的
 
-- **会话音视频与画面**。上游的做法是：`guest/vt_bridge.c` 用 NDK 的 clang 交叉编译成 arm64 代码，由 fwprep 补进 `dyld_shared_cache_arm64e`（`tools/gen_vt_bridge.py` → `tools/fwprep/vt_bridge_generated.go`），把客体的 `VTCompressionSession` 帧经 `kernel/vt_bridge.h` 送到 Android 的 `MediaCodec`（`app/hw_avc.cpp`、`app/jni/avc_service.cpp`）；副屏另有 `gpu/host/carplay_encoder.hpp` 与 display‑1 的 GPU bundle 补丁。这块在 Linux 上可编（`lib` 与 `host` 目标，见 [gpu/README.md](../gpu/README.md)），需要 rustup 与 `scripts/gpu-sources.sh` 拉源码；只有客体部件与 Metal bundle 需要 Xcode。
+- **GPU 直编**。上游的 display‑1 快路径（`gpu::carplay_export/materialize/encode`、`gpu/host/gpu-host.cpp` 的两个 handler、`iosurface` 的 `carplay_pair` 与延迟读回）没有搬过来，`gpu::carplay_enabled()` 现在是恒假的桩，编码走 CPU 读回 NV12 的普通路径。在这台车上是够的：每帧编码 10 ms、NV12 拷贝 0.3 ms，瓶颈在 2.4 GHz 链路的码率而不是编码器，所以没做。
+- **车机侧的行车状态、定位回传、Siri 与旋钮输入**。
 - `CarPlayPhone` 设置页与 WinPlay 伴侣应用；本分支用现有的蓝牙地址行（`RadioAddress`）就够了。
-- 车机侧的行车状态、定位回传、Siri 与旋钮输入。
+
+## 车机的屏幕与触摸
+
+车机把画面和触摸都按**它收到的那张画面的尺寸**换算，而不是按它声明的触摸范围。这台车要的是 2086×948 的流，触摸设备的 HID 描述符里却写着 2312×948——x 差一成，y 恰好相等（948 本来就是画面高度）。按声明值归一化，每个接触点都向左偏，偏移随 x 增大：屏幕左侧的图标仍落在命中区内，右边那几列（设置、高德、网易云）偏进了图标之间的空隙，点下去没有任何反馈；侧栏在 x≈0.02，一成的误差只有几个点，所以一直好用。
+
+`kernel/vt_bridge.h` 把编码帧的尺寸记进 `iosurface::screen_width/screen_height`，`kernel/iokit.cpp` 归一化接触点时优先用画面尺寸，两者不一致时打一行
+`vt: car's contacts read in its picture 2086x948, not the device's 2312x948`。
+
+## 码率
+
+默认是"四分之一比特每像素"，下限 3.5 Mbps（`app/jni/avc_service.cpp`）。在这台车的 2.4 GHz 热点（信道 1、20 MHz、Wi‑Fi 4）上实测 2086×948@30：
+
+| 目标 | 车机收到 | 帧率 | 最大帧间隔 | 触摸到出画 |
+| --- | --- | --- | --- | --- |
+| 2 Mbps | 1980 kbps | 27.8 fps | 166 ms | 61–118 ms |
+| **3.5 Mbps** | 3202 kbps | 29.6 fps | 139 ms | 34 ms |
+| 5 Mbps | 2680 kbps | 17 fps | 414 ms | — |
+
+5 Mbps 这条链路吃不下：车机只收到 2.7 Mbps，帧率掉到 17，间隔 414 ms。换到 5 GHz 热点可以往上走。现场可调 `setprop debug.idroid.avc_bitrate 5000000`（`0` 表示回到自动值），下次码流重新配置时生效。
 
 ## 实测状态
 
@@ -66,7 +85,11 @@
 | 内核与 APK 构建 | ✅（`scripts/build.sh`、`scripts/build-apk.sh`，989 / `0.10-cp1`） |
 | 设置页出现「车机 Wi‑Fi」入口 | 装上了，界面未逐项点验 |
 | 自动加入：`kCmdJoin` 命令与 `IDWJ` 记录、iOS 未经确认不会被告知成功 | ✅ `tests/host/wifitest.cpp` 的 `test_join`，主机与设备均通过 |
-| 与真实车机连接 | ❌ 未验证（没有车机可测） |
+| 与真实车机连接（蓝牙 iAP2 → 加入热点 → AirPlay 会话） | ✅ 已通：画面、声音、触摸都可用 |
+| 车机画面 | ✅ 2086×948@30；2.4 GHz 热点上 29 fps、码流 3.2 Mbps |
+| 车机触摸 | ✅ 按画面尺寸归一化后，主屏每个图标都能一次点中（含原先点不到的设置/高德/网易云） |
+| CarPlay 里启动 App | ✅ 设置、地图、电话、信息、音乐、高德、网易云 |
+| 断开重连 | ✅ 静止画面十分钟不掉线（见 [实测记录](carplay-test.md)） |
 
 ## 已知限制
 

@@ -332,3 +332,64 @@ cmsg out fd=8 mask=0x28 v4=0x0 dst=0.0.0.0 if=0 bytes=48 room=1024
 ### 第四层：FairPlay，还没碰到
 
 发现修好也只是"能列出设备"。AirPlay 会话要加密，iOS 作为发送端需要 FairPlay/MFi 硬件，iDroid 没有 SEP：日志里反复出现的 `com_apple_driver_FairPlayIOKit` 查找全部返回 0。CarPlay 的视频流走同一套加密，所以这一层同样适用——这也是"投屏到 Mac"和"CarPlay 出画面"共同的上限。
+
+## 10. 真机联调：从"能出画"到"能点"（2026-12-19）
+
+车机 Realme GT7 Pro 跑 DiPlay，手机 Xiaomi 15 Pro 跑 iDroid。这一轮的题目是"设置、高德、网易云点不开，点过它们之后其它 App 也要点几次才行"。
+
+### 量法
+
+- 画面与坐标：车机在 adb 上，`adb exec-out screencap -p` 直接截它的屏；走势对照用叠加网格。
+- 触摸：客体内核把每一份 HID 报表都记进日志（`virtual touch screen report len=12: …`），按 `[状态][接触位][x 低][x 高][y 低][y 高]` 两指 6 字节解出来，除以设备声明的范围得到归一化坐标——和车机截图上的图标位置一比就知道偏没偏。
+- 手感与码流：车机 logcat 的 `DiPlay-VideoStats`（`rx=…fps shown=…fps maxGap=…ms kbps=… touch2frame … decode p50=…`）是唯一能看到"用户实际看到的"数字的地方。
+
+### 一次被推翻的判断
+
+一开始看到"点了完全没反馈、而且点过它们之后别的也要点几次"，怀疑是 SpringBoard 的启动队列卡住或 CarPlay 场景缺失。给内核的 `exec_image` 加了 `--log load` 的 exec 行（pid 与 parent）之后，实锤否掉了这个方向：
+
+```
+exec /Applications/Preferences.app/Preferences (pid 228, parent 1)
+exec /Applications/Music.app/Music (pid 221, parent 1)
+```
+
+设置**是被启动了的**——App 起来了，只是画面上什么都没出现。同时正在播放、电话、信息、音乐都能开，说明不是"缺场景"这一类问题。
+
+### 真正的原因：触摸按错误的尺寸归一化
+
+车机把触摸映射进**它收到的那张画面**，而它的 HID 描述符声明的是另一个尺寸：
+
+| 量 | 值 |
+| --- | --- |
+| 车机屏幕 | 2780×1264 |
+| 车机要的码流（`vt: … requesting AVC`） | 2086×948 = 屏幕 ×0.75 |
+| 触摸设备声明的范围（`virtual touch screen 2312x948`） | 2312×948 |
+
+x 差一成（2086 对 2312），y 恰好相等（948 就是画面高度）。于是注入一个落在设置图标中心（1963,270）的点，客人机收到的是 `x=1473`：
+
+```
+1473 / 2312 = 0.637      但图标在 0.706
+1963 × 0.75 = 1472.6     车机算得没错，是归一化的分母错了
+```
+
+误差随 x 线性增大：地图（0.36）偏 40 单位、电话（0.53）偏 110、设置与高德（0.71）偏 150、网易云（0.87）偏 180。图标命中区大约 110 单位宽，所以左边的还能点中、右边的全落进图标之间的空隙——**"右边那三个点不开"和"点一次就开"是同一件事的两面**，所谓"要多点几次"只是手指偶尔偏进了命中区。侧栏在 x≈0.02，一成的误差只有几个点，所以从来没出过问题。
+
+### 改法
+
+`kernel/vt_bridge.h` 在第一次见到一个会话的帧尺寸时记进 `iosurface::screen_width/screen_height`；`kernel/iokit.cpp` 的 `touch_screen_report` 归一化时优先用画面尺寸，与设备声明不一致就打一行 `vt: car's contacts read in its picture 2086x948, not the device's 2312x948`。车机上验证：设置、高德、网易云都能从主屏一次点开。
+
+### 码率：2.4 GHz 的甜点是 3.5 Mbps
+
+同一台车、同一张 2.4 GHz 热点（信道 1、20 MHz、Wi‑Fi 4），`setprop debug.idroid.avc_bitrate` 三档对比：
+
+| 目标 | 车机收到 | 帧率 | 最大帧间隔 | 触摸到出画 |
+| --- | --- | --- | --- | --- |
+| 2 Mbps | 1980 kbps | 27.8 fps | 166 ms | 61–118 ms |
+| **3.5 Mbps** | 3202 kbps | 29.6 fps | 139 ms | 34 ms |
+| 5 Mbps | 2680 kbps | 17 fps | 414 ms | — |
+
+5 Mbps 的码流这条链路收不全（收到 2.7 Mbps），帧率掉到 17、间隔 414 ms。默认值因此定成 3.5 Mbps；换 5 GHz 热点可以再往上。
+
+### 工具上的两个坑
+
+- 手机上的 `adb shell input tap` 会让 adbd 连着卡死（截图 0 字节、`shell` 超时），要模拟点击得在车机上做。
+- 手机无线 adb 在会话期间会掉（手机加入车机热点后不在原网段）。稳定的接法是把手机插在一台机器上用 USB，再让那台机器的 adb server 对外监听（`adb -a nodaemon server start`），外面用 `ADB_SERVER_SOCKET=tcp:<ip>:5037` 连它——这样 CarPlay 换网也不影响调试。
