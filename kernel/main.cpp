@@ -187,6 +187,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--stderr-for") && i + 1 < argc) snprintf(g_stderr_only, sizeof g_stderr_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();

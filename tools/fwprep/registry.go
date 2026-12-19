@@ -464,6 +464,15 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	// The car's own touch screen, for the display a wireless session puts on the head unit. It
+	// is declared here rather than made when the session asks for it: iOS decides which display
+	// a HID service drives when it registers the service, so a device that appears later is one
+	// nobody attaches. The display is the one CarPlay's sender names when it asks for the
+	// device, and it is the same one every session.
+	services = append(services, hidService(id, "carplaytouch", "CarPlay Touch", 0x0D, 0x04, vDict{
+		{"DisplayIntegrated", vBool(false)},
+		{"displayUUID", vStr(carplayDisplayUUID)},
+	}))
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The motion sensors: the phone's (a watch's are not fed by anything yet).
 	if !watch {
@@ -781,9 +790,14 @@ func makeRegistry(devicetree, out string, camera bool) error {
 	return os.WriteFile(out, serializeRegistry(nodeValue(reg)), 0o644)
 }
 
+// The display a wireless CarPlay session streams to. CarPlay's sender names it when it asks for
+// a virtual touch device, and it is the same for every session, so the device the head unit's
+// contacts belong to can be declared before any session exists.
+const carplayDisplayUUID = "b7e6c5a0-1111-4000-8000-000000000001"
+
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "8\n"
+const registryVersion = "9\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

@@ -2257,7 +2257,18 @@ HidService* hid_service(int node) {
 
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage) return &h;
+    if (h.usage_page == page && h.usage == usage && g_nodes[h.node].name != "carplaytouch")
+      return &h;
+  return nullptr;
+}
+
+// The head unit's touch screen, declared with the CarPlay display it drives. Its contacts are
+// the car's, and they go to this service so the guest puts them on that display.
+HidService* carplay_touch_service() {
+  for (auto& h : g_hid)
+    if (g_nodes[h.node].name == "carplaytouch") return &h;
+  for (size_t i = 0; i < g_nodes.size(); ++i)
+    if (g_nodes[i].name == "carplaytouch") return hid_service(static_cast<int>(i));
   return nullptr;
 }
 
@@ -3169,9 +3180,32 @@ struct VirtualTouch {
   bool created = false;
   uint32_t max_x = 0, max_y = 0;
   bool down[2] = {false, false};
+  std::string display_uuid;  // the display the head unit wants its contacts on
 };
 std::mutex g_virtual_touch_lock;
 VirtualTouch g_virtual_touch;
+
+// iOS asks a HID service which display it drives before it uses its contacts
+// ("IOKit property displayUUID of touchscreen: not found" in the log). The head unit names that
+// display when it asks for the device, so the property is set on the service the contacts go to.
+void attach_display_uuid(const std::string& uuid) {
+  std::lock_guard<std::mutex> hold(g_hid_lock);
+  for (auto& node : g_nodes) {
+    if (node.name != "touchscreen") continue;
+    Value value;
+    value.t = Value::kString;
+    value.s = uuid;
+    bool replaced = false;
+    for (auto& [key, old] : node.props.dict) {
+      if (key != "displayUUID") continue;
+      old = value;
+      replaced = true;
+    }
+    if (!replaced) node.props.dict.emplace_back("displayUUID", std::move(value));
+    logf("iokit: touchscreen displayUUID=%s", uuid.c_str());
+    return;
+  }
+}
 
 // A head unit's touch screen is described by its own report descriptor: Usage Page Digitizer,
 // Usage Touch Screen, and the axis maxima that say how wide its contacts are reported. Those
@@ -3202,16 +3236,8 @@ int32_t touch_screen_report(const std::string& report) {
   HidService* panel;
   {
     std::lock_guard<std::mutex> hold(g_hid_lock);
-    panel = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    // The guest's own touch screen only becomes a service here once something has talked to it.
-    // The car's contacts are the first thing that might, so make the service for its node.
-    for (size_t i = 0; !panel && i < g_nodes.size(); ++i) {
-      const Value* page = g_nodes[i].props.get("PrimaryUsagePage");
-      const Value* use = g_nodes[i].props.get("PrimaryUsage");
-      if (!page || !use || page->t != Value::kNumber || use->t != Value::kNumber) continue;
-      if (page->integer() == kUsagePageDigitizer && use->integer() == kUsageTouchScreen)
-        panel = hid_service(static_cast<int>(i));
-    }
+    panel = carplay_touch_service();
+    if (!panel) panel = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
   }
   if (!panel) {
     static bool told = false;
@@ -3281,9 +3307,16 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
       if (!d || d->t != Value::kData) return kIOReturnUnsupported;
       // A touch screen: the head unit's own digitizer, so its contacts reach the guest.
       if (touch_screen_maxima(d->s, &max_x, &max_y)) {
-        std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
-        g_virtual_touch = {true, max_x, max_y, {false, false}};
-        ILOG(kMissing, "virtual touch screen %ux%u", max_x, max_y);
+        const Value* display = props.get("displayUUID");
+        std::string uuid = display && display->t == Value::kString ? display->s : std::string();
+        {
+          std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
+          g_virtual_touch = {true, max_x, max_y, {false, false}, uuid};
+        }
+        // The guest asks a HID service for the display its contacts belong to, and the car just
+        // said which one that is: put it where it is looked for.
+        if (!uuid.empty()) attach_display_uuid(uuid);
+        ILOG(kMissing, "virtual touch screen %ux%u display=%s", max_x, max_y, uuid.c_str());
         return 0;
       }
       if (d->s.size() != sizeof descriptor || memcmp(d->s.data(), descriptor, sizeof descriptor))

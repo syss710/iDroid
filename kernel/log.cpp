@@ -18,6 +18,22 @@ namespace idroid {
 // are unconditional.
 uint32_t g_log_mask = 0;
 char g_log_only[256];
+char g_stderr_only[256];
+extern char g_exe_path[1024];
+
+bool stderr_wanted() {
+  if (!g_stderr_only[0]) return false;
+  const char* base = g_exe_path;
+  if (const char* slash = strrchr(base, '/')) base = slash + 1;
+  const size_t n = strlen(base);
+  for (const char* p = g_stderr_only; *p;) {
+    const char* e = strchr(p, ',');
+    const size_t len = e ? static_cast<size_t>(e - p) : strlen(p);
+    if (len == n && !strncmp(p, base, n)) return true;
+    p += len + (e ? 1 : 0);
+  }
+  return false;
+}
 namespace {
 uint32_t g_full = 0;
 }

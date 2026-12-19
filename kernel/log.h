@@ -24,6 +24,11 @@ enum class Log : uint32_t {
 extern uint32_t g_log_mask;
 // --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
 extern char g_log_only[256];
+// --stderr-for PROG,PROG: keep what these programs write to their standard error. A program's
+// own log is often the only account of a decision it makes internally, and it does not need
+// every program's traps to be kept as well.
+extern char g_stderr_only[256];
+bool stderr_wanted();
 uint32_t g_log_full_mask();
 // Called when a process takes on a program: applies --only.
 void log_program(const char* base);

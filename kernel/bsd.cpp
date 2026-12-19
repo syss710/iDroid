@@ -2233,7 +2233,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (len && !vm::range_in_guest(args[0], len)) return Sys::fail(d::EFAULT_);
         return net_ctl_write(fd, buf, len);
       }
-      if (!guarded && log_on(Log::kTrap) && len < 1024) {
+      const bool keep_text =
+          log_on(Log::kTrap) || ((fd == 1 || fd == 2) && stderr_wanted());
+      if (!guarded && keep_text && len < 1024) {
         char t[200];
         size_t m = len < sizeof t - 1 ? len : sizeof t - 1;
         memcpy(t, buf, m);
