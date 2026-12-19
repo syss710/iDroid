@@ -20,7 +20,8 @@ import java.net.InetAddress;
 //
 // The association is reported back to the guest through WifiLink's Report, which asks this
 // class for the network it is holding while one is.
-final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscovery.Listener {
+final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscovery.Listener,
+        AccessoryP2p.Sink {
     private static final String TAG = "iDroidBLE";
     private static AccessoryJoin current;
 
@@ -37,6 +38,9 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private Network network;
     private LinkProperties link;
     private AccessoryRoute route;
+    // Set when the car's network is a Wi-Fi Direct group joined as a client: its subnet is already
+    // in Android's routing table, so nothing here is pinned through AccessoryRoute.
+    private AccessoryP2p group;
     // A network held for a session that has stopped talking is let go, whatever the Bluetooth
     // link does about it: the phone belongs back on its own network, and nothing here should
     // need the app to be restarted to get it there.
@@ -81,9 +85,26 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         AccessoryJoin join =
                 new AccessoryJoin(context.getApplicationContext(), ssid, psk == null, endpoint, port);
         current = join;
-        // A network the head unit named is the only way to reach it, so it is joined even where
-        // the phone's own Wi-Fi cannot stay up beside it.
-        join.lease.start(ssid, psk == null ? "" : psk, required);
+        // A group named DIRECT- is refused by WifiNetworkSpecifier, so it is joined as a Wi-Fi
+        // Direct client instead; every other name goes the ordinary access-point way.
+        if (ssid.startsWith("DIRECT-")) {
+            join.group = new AccessoryP2p(context, join);
+            join.group.start(ssid);
+            return;
+        }
+        // A head unit in same-LAN mode (DiPlay's "Existing Wi-Fi / Same LAN", 0x4301 still carries
+        // the LAN's name) names an endpoint on the network the phone is already on. There is nothing
+        // to join, and asking Android for a second local-only connection to the same SSID takes the
+        // first one down where two cannot be held - or comes back a minute later, long after the car
+        // started waiting. So that network is published as the car's instead, at once.
+        if (join.lease.alreadyOn(ssid) || join.lease.reaches(endpoint)) {
+            RadioLog.log(TAG, "carplay network reused: " + ssid);
+            join.lease.reuseActive();
+        } else {
+            // A network the head unit named is the only way to reach it, so it is joined even
+            // where the phone's own Wi-Fi cannot stay up beside it.
+            join.lease.start(ssid, psk == null ? "" : psk, required);
+        }
         join.main.postDelayed(join.watchdog, 60000);
     }
 
@@ -123,6 +144,9 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     static boolean releaseIfIdle(long idleMs) {
         AccessoryJoin join = current;
         if (join == null) return true;
+        // A Wi-Fi Direct group joined as a client has no pinned endpoint, so the kernel marks no
+        // traffic for it; the group is held until the car or the app ends it.
+        if (join.group != null) return false;
         File seen = new File(join.home, "accessory-seen");
         if (seen.isFile() && System.currentTimeMillis() - seen.lastModified() < idleMs) return false;
         stop("车机网络上没有流量了");
@@ -130,6 +154,10 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     }
 
     private void release() {
+        if (group != null) {
+            group.close();
+            group = null;
+        }
         discovery.close();
         lease.close();
         AccessoryRoute old = route;
@@ -144,6 +172,26 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         claim(endpoint, port);
         discovery.start(network);
         if (endpoint == null) main.postDelayed(this::gateway, 8000);
+    }
+
+    // The car's Wi-Fi Direct group is up and this phone is a client of it. Nothing is pinned: the
+    // group's subnet is already a route in Android's table, so the guest's own connection to the car
+    // leaves through it. Reported like any joined network, so the guest is told the link is up.
+    @Override public void joined(String iface, InetAddress self, InetAddress owner) {
+        if (current != this) return;
+        // No LinkProperties is built here: Android keeps its constructors private, and the group's
+        // subnet is already in the host's routing table, so the guest's connection to the car leaves
+        // through it without any link being published on its behalf. What the guest is told about
+        // Wi-Fi still comes from the panel's own association report.
+        RadioLog.log(TAG, "carplay p2p joined iface=" + iface + " self="
+                + (self == null ? "-" : self.getHostAddress())
+                + " owner=" + (owner == null ? "-" : owner.getHostAddress())
+                + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress()));
+        File seen = new File(home, "accessory-seen");
+        try {
+            if (!seen.isFile() || !seen.setLastModified(System.currentTimeMillis())) seen.createNewFile();
+        } catch (IOException | RuntimeException ignored) {
+        }
     }
 
     // A head unit that named only its network still has to be told where its AirPlay service is:

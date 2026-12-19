@@ -217,6 +217,9 @@ final class AccessoryStart {
     private static String text(byte[] p, int from, int to) {
         int end = from;
         while (end < to && p[end] != 0) ++end;
+        // A head unit pads some of these strings - the same-LAN message in the field carried
+        // "Redmi_7CA0\n" - and a name with one stray byte in it matches no network at all.
+        while (end > from && (p[end - 1] & 255) <= ' ') --end;
         return new String(p, from, end - from, StandardCharsets.UTF_8);
     }
 

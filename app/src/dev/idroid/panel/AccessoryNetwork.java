@@ -10,11 +10,14 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.net.wifi.WifiNetworkSpecifier;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 
 /** Main-thread lease on a user-selected car AP. Scope only accessory sockets to the returned Network. */
@@ -121,6 +124,74 @@ final class AccessoryNetwork implements AutoCloseable {
             close();
             listener.lost("无法监测已连接的 Wi-Fi");
         }
+    }
+
+    // True when the endpoint the head unit named is an address on the network the phone is already
+    // using: the car sits on the same LAN (DiPlay's "Existing Wi-Fi / Same LAN"), and nothing has to
+    // be joined. The SSID cannot answer this - Android redacts it for a network this app did not
+    // create - so the address is asked instead, and only IPv4: a link-local IPv6 endpoint belongs to
+    // every interface and would say nothing about which network the car is on.
+    boolean reaches(InetAddress endpoint) {
+        if (cm == null || !(endpoint instanceof Inet4Address)) return false;
+        Network active;
+        LinkProperties links;
+        NetworkCapabilities caps;
+        try {
+            active = cm.getActiveNetwork();
+            links = active == null ? null : cm.getLinkProperties(active);
+            caps = active == null ? null : cm.getNetworkCapabilities(active);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        if (links == null || caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            return false;
+        }
+        return AccessoryRoute.onLink(links, endpoint);
+    }
+
+    // True when the network the head unit named is the one the phone is already on, by name. Android
+    // hides the SSID from apps it does not trust with location or nearby devices; the panel holds
+    // both, so this reads it straight from the association rather than guessing.
+    boolean alreadyOn(String ssid) {
+        if (cm == null || ssid == null || ssid.isEmpty()) return false;
+        WifiManager wifi = context.getSystemService(WifiManager.class);
+        if (wifi == null) return false;
+        String now;
+        try {
+            WifiInfo info = wifi.getConnectionInfo();
+            now = info == null ? null : info.getSSID();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        if (now == null || now.isEmpty()) return false;
+        if (now.length() > 1 && now.startsWith("\"") && now.endsWith("\"")) {
+            now = now.substring(1, now.length() - 1);
+        }
+        return now.equals(ssid);
+    }
+
+    // Publish that network as the car's: nothing is joined, nothing is replaced, so a phone whose
+    // only Wi-Fi is the car's LAN keeps it - and the phone's own traffic keeps using it too.
+    void reuseActive() {
+        close();
+        Network active = null;
+        LinkProperties links = null;
+        try {
+            active = cm.getActiveNetwork();
+            if (active != null) links = cm.getLinkProperties(active);
+        } catch (RuntimeException ignored) {
+        }
+        if (active == null || links == null || links.getInterfaceName() == null) {
+            listener.lost("车机点名的网络就是当前网络，但读不到它的地址");
+            return;
+        }
+        Lease lease = new Lease(active);
+        lease.observed = true;
+        lease.car = active;
+        lease.accepted = true;
+        lease.links = links;
+        current = lease;
+        listener.ready(active, links);
     }
 
     @Override public void close() {
