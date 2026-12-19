@@ -86,11 +86,17 @@ final class AccessoryP2p implements AutoCloseable {
             return;
         }
         RadioLog.log("iDroidBLE", "carplay p2p looking for " + ssid);
-        // The car recreates its group with a new name every half minute, so the join has to be in
-        // before the next one: an owner seen earlier is dialled at once, discovery only refreshing
-        // it. Waiting for discovery first loses the race on every round.
+        // A group left over from an earlier round keeps the framework busy and every later connect
+        // is refused with BUSY, so whatever this side still holds is dropped first.
+        try {
+            p2p.removeGroup(channel, null);
+        } catch (RuntimeException ignored) {
+        }
+        // A remembered owner cannot be dialled blind: the framework answers ERROR for an address it
+        // has not just discovered, so the join still starts from a fresh peer list. The remembered
+        // one is only a note in the log of what this phone expects to find.
         String known = rememberedOwner();
-        if (known != null) connect(known, null);
+        if (known != null) RadioLog.log("iDroidBLE", "carplay p2p remembered owner " + known);
         p2p.discoverPeers(channel, new WifiP2pManager.ActionListener() {
             @Override public void onSuccess() {
                 askPeers();
@@ -148,9 +154,11 @@ final class AccessoryP2p implements AutoCloseable {
             rememberOwner(address);
             p2p.connect(channel, config, new WifiP2pManager.ActionListener() {
                 @Override public void onSuccess() {
+                    RadioLog.log("iDroidBLE", "carplay p2p connect accepted " + address);
                 }
 
                 @Override public void onFailure(int reason) {
+                    RadioLog.log("iDroidBLE", "carplay p2p connect refused reason=" + reason);
                     fail("Wi-Fi Direct 连接被拒绝 reason=" + reason);
                 }
             });
@@ -234,7 +242,7 @@ final class AccessoryP2p implements AutoCloseable {
         if (p2p != null && channel != null) {
             try {
                 p2p.cancelConnect(channel, null);
-                if (connected) p2p.removeGroup(channel, null);
+                p2p.removeGroup(channel, null);
             } catch (RuntimeException ignored) {
             }
         }

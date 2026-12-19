@@ -43,6 +43,17 @@ final class AccessoryRoute implements Closeable {
         this(home, network, checkedIndex(link, address, port), address, port);
     }
 
+    // A group joined as a Wi-Fi Direct client has no Network to bind sockets to - Android keeps the
+    // group's interface out of ConnectivityManager - but its subnet is already in the host's routing
+    // table, so the interface index alone is what the kernel needs to scope this endpoint.
+    static AccessoryRoute onInterface(File home, int index, InetAddress address, int port)
+            throws IOException {
+        if (port < 1 || port > 65535 || index <= 0 || address == null) {
+            throw new IOException("No interface for this endpoint");
+        }
+        return new AccessoryRoute(home, null, index, address, port);
+    }
+
     static int checkedIndex(LinkProperties link, InetAddress address, int port) throws IOException {
         if (port < 1 || port > 65535 || !onLink(link, address)) throw new IOException("Not on link");
         NetworkInterface iface = NetworkInterface.getByName(link.getInterfaceName());
@@ -96,7 +107,9 @@ final class AccessoryRoute implements Closeable {
                     descriptors = client.getAncillaryFileDescriptors();
                     if (closed || descriptors == null || descriptors.length != 1 ||
                             count != record.length || !Arrays.equals(request, record)) continue;
-                    network.bindSocket(descriptors[0]);
+                    // No network means the group's own interface already carries the route: the
+                    // socket is left to the ordinary one, and only the scoping index is published.
+                    if (network != null) network.bindSocket(descriptors[0]);
                     if (!closed) client.getOutputStream().write(1);
                 } finally {
                     if (descriptors != null) for (FileDescriptor fd : descriptors) {

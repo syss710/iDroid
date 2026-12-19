@@ -27,6 +27,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private static final String TAG = "iDroidBLE";
     private static AccessoryJoin current;
 
+    private final Context app;
     private final AccessoryNetwork lease;
     private final AccessoryDiscovery discovery;
     private final File home;
@@ -52,6 +53,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // guest only needs to be told which address it is on.
     private byte[] groupIpv4;
     private int groupPrefix;
+    private int groupIndex;
     private InetAddress groupOwner;
     // A network held for a session that has stopped talking is let go, whatever the Bluetooth
     // link does about it: the phone belongs back on its own network, and nothing here should
@@ -64,6 +66,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     };
 
     private AccessoryJoin(Context context, String ssid, boolean open, InetAddress endpoint, int port) {
+        this.app = context;
         this.home = context.getFilesDir();
         this.ssid = ssid;
         this.security = open ? WifiLink.SEC_OPEN : WifiLink.SEC_WPA2_PSK;
@@ -101,11 +104,23 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         AccessoryJoin join =
                 new AccessoryJoin(context.getApplicationContext(), ssid, psk == null, endpoint, port);
         current = join;
+        // Which way this name goes, spelled out: the two paths differ in what the framework allows
+        // and a name that looks like one kind is not always the other (a vendor's own group prefix).
+        StringBuilder hex = new StringBuilder();
+        for (byte b : ssid.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+            hex.append(String.format("%02x", b));
+        }
+        RadioLog.log(TAG, "carplay route: ssid=" + ssid + " hex=" + hex
+                + " p2p=" + (ssid.startsWith("DIRECT-") ? "yes" : "no"));
         // A group named DIRECT- is refused by WifiNetworkSpecifier, so it is joined as a Wi-Fi
         // Direct client instead; every other name goes the ordinary access-point way.
         if (ssid.startsWith("DIRECT-")) {
             join.group = new AccessoryP2p(context, join);
             join.group.start(ssid);
+            // The framework refuses this phone's Wi-Fi Direct connects outright (ERROR, on this
+            // vendor's build), but a group is still an access point at the radio level. Suggested to
+            // the system as a plain network, it is joined the ordinary way if the user allows it.
+            join.suggest(ssid, psk);
             return;
         }
         // A head unit in same-LAN mode (DiPlay's "Existing Wi-Fi / Same LAN", 0x4301 still carries
@@ -168,6 +183,26 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         if (seen.isFile() && System.currentTimeMillis() - seen.lastModified() < idleMs) return false;
         stop("车机网络上没有流量了");
         return true;
+    }
+
+    // Hand the car's group to the system as a network to join by itself. The suggestion is what
+    // Android lets an app do without holding the radio: the system decides, and the user's approval
+    // (a notification) is what turns it into an actual association.
+    private void suggest(String ssid, String psk) {
+        try {
+            android.net.wifi.WifiManager wifi = app.getSystemService(android.net.wifi.WifiManager.class);
+            if (wifi == null) return;
+            android.net.wifi.WifiNetworkSuggestion suggestion =
+                    new android.net.wifi.WifiNetworkSuggestion.Builder()
+                            .setSsid(ssid)
+                            .setWpa2Passphrase(psk == null || psk.isEmpty() ? "0123456789" : psk)
+                            .setIsMetered(false)
+                            .build();
+            int status = wifi.addNetworkSuggestions(java.util.Collections.singletonList(suggestion));
+            RadioLog.log(TAG, "carplay suggest: ssid=" + ssid + " status=" + status);
+        } catch (RuntimeException failed) {
+            RadioLog.log(TAG, "carplay suggest failed: " + failed.getClass().getSimpleName());
+        }
     }
 
     private void release() {
@@ -247,6 +282,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
             byte[] raw = self.getAddress();
             if (raw != null && raw.length == 4) groupIpv4 = raw;
             groupPrefix = prefixOf(iface);
+            groupIndex = indexOf(iface);
             groupOwner = owner;
         }
         // No LinkProperties is built here: Android keeps its constructors private, and the group's
@@ -262,6 +298,28 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
             if (!seen.isFile() || !seen.setLastModified(System.currentTimeMillis())) seen.createNewFile();
         } catch (IOException | RuntimeException ignored) {
         }
+        // The car named its own address on that group (192.168.49.1, the owner). Pinning it is what
+        // tells the guest where the accessory's AirPlay service is - the same one endpoint the
+        // access-point path publishes.
+        p2pClaim(owner != null ? owner : endpoint, port);
+    }
+
+    private void p2pClaim(InetAddress address, int want) {
+        if (address == null || want <= 0 || route != null || groupIndex <= 0) return;
+        final int index = groupIndex;
+        worker.execute(() -> {
+            AccessoryRoute named;
+            try {
+                named = AccessoryRoute.onInterface(home, index, address, want);
+            } catch (IOException | RuntimeException failed) {
+                RadioLog.log(TAG, "carplay p2p endpoint not published: " + failed.getMessage());
+                return;
+            }
+            main.post(() -> {
+                if (current == this && route == null) route = named;
+                else named.close();
+            });
+        });
     }
 
     // A head unit that named only its network still has to be told where its AirPlay service is:
@@ -343,6 +401,15 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     static InetAddress groupOwnerOf() {
         AccessoryJoin join = current;
         return join == null ? null : join.groupOwner;
+    }
+
+    private static int indexOf(String iface) {
+        try {
+            java.net.NetworkInterface nic = java.net.NetworkInterface.getByName(iface);
+            return nic == null ? 0 : nic.getIndex();
+        } catch (java.io.IOException | RuntimeException none) {
+            return 0;
+        }
     }
 
     private static int prefixOf(String iface) {
