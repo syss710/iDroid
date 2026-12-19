@@ -17,6 +17,8 @@
 #include <atomic>
 #include <ctime>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -160,6 +162,67 @@ inline bool route_own_address(const sockaddr_storage& s) {
   return IN6_IS_ADDR_LOOPBACK(&v6.sin6_addr);
 }
 
+// The accessory's link as the host has it: that interface's IPv4 address and mask. Asked once a
+// datagram, so cached for a few seconds; an interface that comes up or changes address inside
+// that window is rare enough to wait for.
+inline bool accessory_subnet(uint32_t index, uint32_t* net, uint32_t* mask) {
+  static std::atomic<uint32_t> cached_index{0}, cached_net{0}, cached_mask{0}, cached_known{0};
+  static std::atomic<int64_t> when{0};
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (cached_index.load(std::memory_order_relaxed) == index &&
+      now - when.load(std::memory_order_relaxed) < 5000) {
+    *net = cached_net.load(std::memory_order_relaxed);
+    *mask = cached_mask.load(std::memory_order_relaxed);
+    return cached_known.load(std::memory_order_relaxed) != 0;
+  }
+  uint32_t net4 = 0, mask4 = 0;
+  bool known = false;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) == 0 && list) {
+    for (ifaddrs* it = list; it; it = it->ifa_next) {
+      if (!it->ifa_name || !it->ifa_addr || it->ifa_addr->sa_family != AF_INET ||
+          !(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK))
+        continue;
+      if (if_nametoindex(it->ifa_name) != index) continue;
+      const uint32_t address = ntohl(reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr);
+      uint32_t m = 0xffffffffu;
+      if (it->ifa_netmask)
+        m = ntohl(reinterpret_cast<sockaddr_in*>(it->ifa_netmask)->sin_addr.s_addr);
+      net4 = address & m;
+      mask4 = m;
+      known = true;
+      break;
+    }
+    freeifaddrs(list);
+  }
+  cached_index.store(index, std::memory_order_relaxed);
+  cached_net.store(net4, std::memory_order_relaxed);
+  cached_mask.store(mask4, std::memory_order_relaxed);
+  cached_known.store(known ? 1 : 0, std::memory_order_relaxed);
+  when.store(now, std::memory_order_relaxed);
+  *net = net4;
+  *mask = mask4;
+  return known;
+}
+
+// Whether a datagram belongs to the accessory's link: the multicast a head unit is found on, and
+// that interface's own subnet. Everything else is the phone's traffic, which must keep leaving on
+// the phone's network even while the guest's own Wi-Fi is the accessory's.
+inline bool accessory_link_destination(const sockaddr_storage& s, uint32_t index) {
+  if (s.ss_family == AF_INET) {
+    const auto& v4 = reinterpret_cast<const sockaddr_in&>(s);
+    const uint32_t address = ntohl(v4.sin_addr.s_addr);
+    if ((address >> 28) == 0xE || (address >> 24) == 0xEF) return true;  // 224/4 and 239/8
+    uint32_t net = 0, mask = 0;
+    if (accessory_subnet(index, &net, &mask)) return (address & mask) == net;
+    return false;
+  }
+  const auto& v6 = reinterpret_cast<const sockaddr_in6&>(s);
+  if (IN6_IS_ADDR_MULTICAST(&v6.sin6_addr)) return true;
+  return IN6_IS_ADDR_LINKLOCAL(&v6.sin6_addr);
+}
+
 // The streams of the session are datagrams whose ports the head unit picks after the fact, so
 // there is no address to match in the published record. While a record is published the guest's
 // Wi-Fi is that network, so its datagrams leave through that interface.
@@ -169,6 +232,12 @@ inline bool accessory_send_route(int fd, const sockaddr_storage& destination) {
   const auto family = destination.ss_family;
   if (family != AF_INET && family != AF_INET6) return true;
   if (route_own_address(destination)) return true;
+  // The guest's Wi-Fi is the accessory's network, but only the accessory lives there: a datagram
+  // to anything else is the phone's own traffic and has to leave on the phone's own network.
+  // Forcing every datagram onto the accessory's interface sent the guest's DNS to a head unit
+  // that answers nothing, so while a session ran no name resolved and the apps that need one
+  // (music, navigation) looked offline even though their connections would have worked.
+  if (!accessory_link_destination(destination, index)) return true;
   const uint32_t host_index = htonl(index);
   const int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
   const int unicast = family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF;
