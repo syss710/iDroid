@@ -1156,6 +1156,7 @@ struct HidService {
   uint32_t usage_page = 0, usage = 0;  // PrimaryUsagePage, PrimaryUsage: which of the host's events it reports
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
+  uint64_t notify_key = 0;       // the same port, addressed from any process
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
 };
@@ -2432,7 +2433,9 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    // By key: the process that has the events is not the one that reads them.
+    if (d.notify_key) ipc::kernel_send_key(d.notify_key, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    else ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
   }
 }
 
@@ -3318,20 +3321,30 @@ void notify_service_interest(int node, uint32_t message) {
     ILOG(kMissing, "IOKit interest %s told %zu", g_nodes[node].name.c_str(), list.size());
 }
 
-void attach_display_uuid(const std::string& uuid) {
-  HidHold hold;
-  for (auto& node : g_nodes) {
-    if (node.name != "carplaytouch") continue;
+// Which display a service drives is named twice in iOS: IOHIDEventDriver reads "DisplayUUID"
+// (IOHIDEventServiceKeys.h's kIOHIDDisplayUUIDKey), everything around the event system spells it
+// "displayUUID". Both are written, so whichever reader comes first finds the display - a
+// display-integrated touch with no display to integrate with goes nowhere.
+void set_display_uuid(Node& node, const std::string& uuid) {
+  for (const char* wanted : {"DisplayUUID", "displayUUID"}) {
     Value value;
     value.t = Value::kString;
     value.s = uuid;
     bool replaced = false;
     for (auto& [key, old] : node.props.dict) {
-      if (key != "displayUUID") continue;
+      if (key != wanted) continue;
       old = value;
       replaced = true;
     }
-    if (!replaced) node.props.dict.emplace_back("displayUUID", std::move(value));
+    if (!replaced) node.props.dict.emplace_back(wanted, std::move(value));
+  }
+}
+
+void attach_display_uuid(const std::string& uuid) {
+  HidHold hold;
+  for (auto& node : g_nodes) {
+    if (node.name != "carplaytouch") continue;
+    set_display_uuid(node, uuid);
     logf("iokit: carplaytouch displayUUID=%s", uuid.c_str());
     const int index = static_cast<int>(&node - g_nodes.data());
     notify_service_interest(index, 0xe0000130u /* kIOMessageServicePropertyChange */);
@@ -3399,6 +3412,17 @@ int32_t touch_screen_report(const std::string& report) {
            panel->notify_port);
     }
   }
+  {
+    // The reader's cursor: if it moves between reports, backboardd is taking the contacts and
+    // what becomes of them is decided further in; if it stays put, nothing reads this service.
+    static unsigned shown = 0;
+    if (panel->queue && shown < 8) {
+      ++shown;
+      ILOG(kMissing, "vt: car's screen queue head=%u tail=%u",
+           __atomic_load_n(&panel->queue[1], __ATOMIC_ACQUIRE),
+           __atomic_load_n(&panel->queue[2], __ATOMIC_ACQUIRE));
+    }
+  }
   uint32_t mx, my;
   {
     std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
@@ -3448,8 +3472,12 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
       if (!d || d->t != Value::kData) return kIOReturnUnsupported;
       // A touch screen: the head unit's own digitizer, so its contacts reach the guest.
       if (touch_screen_maxima(d->s, &max_x, &max_y)) {
+        std::string keys;  // what the head unit's driver says about the device it creates
+        for (const auto& [key, value] : props.dict) keys += (keys.empty() ? "" : ", ") + key;
         const Value* display = props.get("displayUUID");
+        if (!display) display = props.get("DisplayUUID");
         std::string uuid = display && display->t == Value::kString ? display->s : std::string();
+        ILOG(kMissing, "virtual touch screen create props: %s (display='%s')", keys.c_str(), uuid.c_str());
         {
           std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
           g_virtual_touch = {true, max_x, max_y, {false, false}, uuid};
@@ -3474,7 +3502,10 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
           put("PrimaryUsagePage", num(0x0D));
           put("PrimaryUsage", num(0x04));
           put("DisplayIntegrated", yes(false));
-          if (!uuid.empty()) put("displayUUID", str(uuid));
+          if (!uuid.empty()) {
+            put("DisplayUUID", str(uuid));
+            put("displayUUID", str(uuid));
+          }
           int device = publish_hid_device(std::move(props), "carplayscreen");
           // The service the event system attached is the one whose contacts are used, so it is
           // the one told which display they belong to.
@@ -4030,7 +4061,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         HidHold hold;
-        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        HidService* h = hid_service(conn->node);
+        h->notify_port = rq.nports ? rq.ports[0] : 0;
+        h->notify_key = rq.nports ? ipc::port_key_of_name(rq.ports[0]) : 0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
