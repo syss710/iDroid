@@ -1180,6 +1180,7 @@ HidService* hid_at(uint32_t i) { return &g_hid_table->services[i]; }
 
 void load() {
   if (!g_hid_table) g_hid_table = shm::make<HidTable>();  // once, in the process every other forks from
+  iosurface::note_touch(0);  // the same: the clock a session's contact and the frame that shows it share
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
   if (g_loaded.load(std::memory_order_relaxed)) return;
@@ -3431,6 +3432,7 @@ int32_t touch_screen_report(const std::string& report) {
     my = g_virtual_touch.max_y ? g_virtual_touch.max_y : 1;
   }
   const uint64_t now = now_ns();
+  iosurface::note_touch(now);  // the frame that shows this contact is some time away; vt says how long
   for (uint32_t finger = 0; finger < 2; ++finger) {
     const size_t at = static_cast<size_t>(finger) * 6;
     if (report.size() < at + 6) break;

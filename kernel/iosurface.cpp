@@ -30,6 +30,25 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::iosurface {
+
+namespace {
+// In the arena, and allocated before the first fork: the contact arrives in the process that
+// receives the session and the frame that shows it is encoded in the one that composites.
+struct TouchClock {
+  std::atomic<uint64_t> at{0};
+};
+TouchClock* g_touch_clock = nullptr;
+}  // namespace
+
+void note_touch(uint64_t host_ns) {
+  if (!g_touch_clock) g_touch_clock = shm::make<TouchClock>();
+  if (host_ns) g_touch_clock->at.store(host_ns, std::memory_order_release);
+}
+
+uint64_t last_touch() {
+  if (!g_touch_clock) g_touch_clock = shm::make<TouchClock>();
+  return g_touch_clock->at.load(std::memory_order_acquire);
+}
 namespace {
 
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);

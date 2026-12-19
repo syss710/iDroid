@@ -27,6 +27,18 @@ inline void frame_done(uint64_t micros) {
   static uint64_t count = 0, since = 0, total = 0, worst = 0;
   if (!log_on(Log::kFrames)) return;
   const uint64_t now = micros_now();
+  // The car's last contact and the frame that carries it: the part of the delay the guest owns,
+  // which the head unit's own touch-to-frame cannot separate from the link.
+  {
+    const uint64_t touch = iosurface::last_touch();
+    static uint64_t shown = 0;
+    // The first frame after each contact, not the newest one repeatedly: what a finger feels is
+    // the wait for the picture that shows it.
+    if (touch && touch != shown && now * 1000 > touch && now * 1000 - touch < 1000000000ull) {
+      shown = touch;
+      logf("vt: contact to frame %llu ms", (unsigned long long)((now * 1000 - touch) / 1000000));
+    }
+  }
   if (!since) since = now;
   ++count;
   total += micros;

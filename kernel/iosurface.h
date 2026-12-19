@@ -104,4 +104,11 @@ bool carplay_scope(uint64_t mode);
 bool ram_planes(uint64_t y, uint64_t y_bytes, uint64_t uv, uint64_t uv_bytes, int* fd,
                 uint64_t* y_at, uint64_t* uv_at);
 
+// When the car's last contact arrived on the host's clock, in nanoseconds. The contact arrives
+// in the process that receives the session and the frame that shows it is encoded in the one
+// that composites, so the two share it here: a touch that takes long to appear is either slow
+// to be drawn or slow to be encoded, and this says which.
+void note_touch(uint64_t host_ns);
+uint64_t last_touch();
+
 }  // namespace idroid::iosurface
