@@ -2577,7 +2577,7 @@ Sys connect_socket(int fd, Address& dst) {
     // phone's stack refused it. An app that says there is no internet while this stays silent
     // never tried at all, which is a different problem from one that tried and was refused.
     static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) < 24) {
+    if (said.fetch_add(1, std::memory_order_relaxed) < 400) {
       char where[64] = "?";
       const auto family = dst.ptr()->sa_family;
       if (family == AF_INET) {
@@ -2590,6 +2590,20 @@ Sys connect_socket(int fd, Address& dst) {
       }
       ILOG(kMissing, "net: %s connect %s -> %d", ::idroid::g_exe_path, where,
            static_cast<int>(result.err));
+    }
+  }
+  if (!result.err) {
+    // A connection that did leave is worth one line too: whether the guest tries at all is what
+    // separates its own "no internet" decision from a route that breaks underneath it.
+    static std::atomic<unsigned> left{0};
+    const auto family = dst.ptr()->sa_family;
+    if (family == AF_INET && left.fetch_add(1, std::memory_order_relaxed) < 200) {
+      const auto& v4 = reinterpret_cast<const sockaddr_in&>(*dst.ptr());
+      const auto* a = reinterpret_cast<const uint8_t*>(&v4.sin_addr);
+      if (a[0] != 192 && a[0] != 10 && a[0] != 127) {
+        ILOG(kMissing, "net: %s connect %u.%u.%u.%u:%u ok", ::idroid::g_exe_path,
+             a[0], a[1], a[2], a[3], ntohs(v4.sin_port));
+      }
     }
   }
   return result;

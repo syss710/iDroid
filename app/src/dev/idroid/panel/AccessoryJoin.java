@@ -308,6 +308,10 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
             if (!seen.isFile() || !seen.setLastModified(System.currentTimeMillis())) seen.createNewFile();
         } catch (IOException | RuntimeException ignored) {
         }
+        // The guest's own network stack only asks what en0 is when something changes on its side,
+        // and joining a group here changes nothing it can see. One report makes it ask - and the
+        // answer is now the car's group (kernel/bsd_if.cpp accessory_link()).
+        WifiLink.refresh();
         // The car named its own address on that group (192.168.49.1, the owner). Pinning it is what
         // tells the guest where the accessory's AirPlay service is - the same one endpoint the
         // access-point path publishes.

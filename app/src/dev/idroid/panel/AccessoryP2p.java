@@ -86,12 +86,10 @@ final class AccessoryP2p implements AutoCloseable {
             return;
         }
         RadioLog.log("iDroidBLE", "carplay p2p looking for " + ssid);
-        // A group left over from an earlier round keeps the framework busy and every later connect
-        // is refused with BUSY, so whatever this side still holds is dropped first.
-        try {
-            p2p.removeGroup(channel, null);
-        } catch (RuntimeException ignored) {
-        }
+        // Nothing is torn down here: removeGroup right after initialize leaves the framework in a
+        // state where discovery answers with an empty peer list for the rest of the session, and a
+        // join that never even sees the car is worse than one that has to be retried.
+        
         // A remembered owner cannot be dialled blind: the framework answers ERROR for an address it
         // has not just discovered, so the join still starts from a fresh peer list. The remembered
         // one is only a note in the log of what this phone expects to find.
@@ -111,14 +109,25 @@ final class AccessoryP2p implements AutoCloseable {
         main.postDelayed(timeout, 45000);
     }
 
+    // Discovery answers with an empty list until the radio has actually heard the group, so the
+    // question is asked again rather than left to a broadcast that may never come.
+    private final Runnable ask = () -> {
+        if (connected || p2p == null || channel == null) return;
+        askPeers();
+    };
+
     private void askPeers() {
         if (p2p == null || channel == null) return;
+        main.removeCallbacks(ask);
         asking = true;
         p2p.requestPeers(channel, list -> {
             asking = false;
             if (connected) return;
             WifiP2pDevice owner = owner(list == null ? null : list.getDeviceList());
-            if (owner == null) return;  // a later broadcast may still name it
+            if (owner == null) {
+                if (!connected) main.postDelayed(ask, 2000);
+                return;
+            }
             connect(owner.deviceAddress, owner.deviceName);
         });
     }
@@ -128,12 +137,20 @@ final class AccessoryP2p implements AutoCloseable {
     // single peer is taken as it is: nothing else is in range of that group.
     private WifiP2pDevice owner(Collection<WifiP2pDevice> peers) {
         if (peers == null || peers.isEmpty()) return null;
+        // The owner this phone joined before comes first: a group's name carries a random P2P
+        // identifier (DIRECT-dp44fbf1327e80-XXXX), not the device's own name, so the name check
+        // below only works by luck. The address does not change.
+        String known = rememberedOwner();
+        for (WifiP2pDevice device : peers) {
+            if (device == null || device.deviceAddress == null) continue;
+            if (known != null && known.equalsIgnoreCase(device.deviceAddress)) return device;
+        }
         for (WifiP2pDevice device : peers) {
             if (device == null || device.deviceName == null) continue;
             String name = device.deviceName.trim();
             if (!name.isEmpty() && wanted != null && wanted.contains(name)) return device;
         }
-        if (peers.size() != 1) return null;
+        // One car in range: whatever the only peer is, it owns the group the car just announced.
         return peers.iterator().next();
     }
 
@@ -242,7 +259,6 @@ final class AccessoryP2p implements AutoCloseable {
         if (p2p != null && channel != null) {
             try {
                 p2p.cancelConnect(channel, null);
-                p2p.removeGroup(channel, null);
             } catch (RuntimeException ignored) {
             }
         }
