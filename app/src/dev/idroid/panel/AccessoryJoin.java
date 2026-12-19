@@ -10,6 +10,8 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 
 // A head unit's own network, joined because iOS asked for it. wifid finds the SSID over the
@@ -41,6 +43,10 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // Set when the car's network is a Wi-Fi Direct group joined as a client: its subnet is already
     // in Android's routing table, so nothing here is pinned through AccessoryRoute.
     private AccessoryP2p group;
+    // Set when the car named the network the phone is already on (same-LAN mode). Its endpoint may
+    // be a link-local IPv6 address that only belongs to the car's own group interface, so an IPv4
+    // address for the same head unit is preferred there - see ready().
+    private boolean ownNetwork;
     // A network held for a session that has stopped talking is let go, whatever the Bluetooth
     // link does about it: the phone belongs back on its own network, and nothing here should
     // need the app to be restarted to get it there.
@@ -99,6 +105,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         // started waiting. So that network is published as the car's instead, at once.
         if (join.lease.alreadyOn(ssid) || join.lease.reaches(endpoint)) {
             RadioLog.log(TAG, "carplay network reused: " + ssid);
+            join.ownNetwork = true;
             join.lease.reuseActive();
         } else {
             // A network the head unit named is the only way to reach it, so it is joined even
@@ -169,9 +176,56 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         if (current != this) return;
         this.network = network;
         this.link = properties;
+        // On the phone's own network the head unit sometimes names a link-local IPv6 address that
+        // belongs to its Wi-Fi Direct group interface and cannot be reached from here at all (the
+        // phone answers 100% loss to that address while its IPv4 one answers). What can be reached
+        // is remembered from a previous message or found by discovery, so neither is rushed.
+        if (ownNetwork && endpoint instanceof Inet6Address) {
+            InetAddress remembered = remember(null, 0);
+            if (remembered != null) {
+                RadioLog.log(TAG, "carplay endpoint v4 remembered at " + remembered.getHostAddress());
+                claim(remembered, port);
+            }
+            discovery.start(network);
+            main.postDelayed(this::lastResort, 8000);
+            return;
+        }
+        if (endpoint instanceof Inet4Address) remember(endpoint, port);
         claim(endpoint, port);
         discovery.start(network);
         if (endpoint == null) main.postDelayed(this::gateway, 8000);
+    }
+
+    // Nothing else answered: the address the car named is the only one left to try, even if it is
+    // the link-local one this network cannot reach.
+    private void lastResort() {
+        if (current != this || route != null || endpoint == null) return;
+        RadioLog.log(TAG, "carplay endpoint v4 unknown, trying " + endpoint.getHostAddress());
+        claim(endpoint, port);
+    }
+
+    // The IPv4 endpoint this head unit named before, kept per SSID: a car's own LAN address does not
+    // move between sessions, and that is the one that reaches it. Written when a message carries an
+    // IPv4 address; read when it carries only an IPv6 one.
+    private InetAddress remember(InetAddress store, int storePort) {
+        File file = new File(home, "accessory-v4");
+        if (store != null) {
+            try (java.io.FileWriter out = new java.io.FileWriter(file, true)) {
+                out.write(ssid + "\t" + store.getHostAddress() + "\t" + storePort + "\n");
+            } catch (IOException | RuntimeException ignored) {
+            }
+            return store;
+        }
+        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.FileReader(file))) {
+            String line, found = null;
+            while ((line = in.readLine()) != null) {
+                String[] parts = line.split("\t");
+                if (parts.length >= 2 && parts[0].equals(ssid)) found = parts[1];
+            }
+            return found == null ? null : InetAddress.getByName(found);
+        } catch (IOException | RuntimeException none) {
+            return null;
+        }
     }
 
     // The car's Wi-Fi Direct group is up and this phone is a client of it. Nothing is pinned: the
@@ -235,6 +289,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // link is the one to reach. Anything else on that network is left alone.
     @Override public void found(String instance, InetAddress address, int port) {
         if (current != this || route != null) return;
+        if (ownNetwork && address instanceof Inet6Address) return;
         if (link == null || !AccessoryRoute.onLink(link, address)) return;
         final Network held = network;
         final LinkProperties links = link;

@@ -41,6 +41,7 @@ final class AccessoryP2p implements AutoCloseable {
     private BroadcastReceiver receiver;
     private String wanted;
     private boolean asking, connected;
+    private String tried;
 
     // The car gives up on a group that nobody joins within its own patience; this matches it.
     private final Runnable timeout = () -> {
@@ -84,6 +85,11 @@ final class AccessoryP2p implements AutoCloseable {
             return;
         }
         RadioLog.log("iDroidBLE", "carplay p2p looking for " + ssid);
+        // The car recreates its group with a new name every half minute, so the join has to be in
+        // before the next one: an owner seen earlier is dialled at once, discovery only refreshing
+        // it. Waiting for discovery first loses the race on every round.
+        String known = rememberedOwner();
+        if (known != null) connect(known, null);
         p2p.discoverPeers(channel, new WifiP2pManager.ActionListener() {
             @Override public void onSuccess() {
                 askPeers();
@@ -106,7 +112,7 @@ final class AccessoryP2p implements AutoCloseable {
             if (connected) return;
             WifiP2pDevice owner = owner(list == null ? null : list.getDeviceList());
             if (owner == null) return;  // a later broadcast may still name it
-            connect(owner);
+            connect(owner.deviceAddress, owner.deviceName);
         });
     }
 
@@ -124,13 +130,16 @@ final class AccessoryP2p implements AutoCloseable {
         return peers.iterator().next();
     }
 
-    private void connect(WifiP2pDevice owner) {
+    private void connect(String address, String name) {
+        if (address == null || address.equals(tried)) return;
+        tried = address;
         try {
             WifiP2pConfig config = new WifiP2pConfig();
-            config.deviceAddress = owner.deviceAddress;
+            config.deviceAddress = address;
             config.groupOwnerIntent = 0;  // the car owns the group; this side is only a client
-            RadioLog.log("iDroidBLE", "carplay p2p connecting " + owner.deviceAddress
-                    + " name=" + (owner.deviceName == null ? "-" : owner.deviceName));
+            RadioLog.log("iDroidBLE", "carplay p2p connecting " + address
+                    + " name=" + (name == null ? "-" : name));
+            rememberOwner(address);
             p2p.connect(channel, config, new WifiP2pManager.ActionListener() {
                 @Override public void onSuccess() {
                 }
@@ -171,6 +180,29 @@ final class AccessoryP2p implements AutoCloseable {
         } catch (RuntimeException | java.net.SocketException ignored) {
         }
         return null;
+    }
+
+    // The owner this phone last joined, kept across sessions: one car in range means one address,
+    // and dialling it straight away is what fits inside the car's own group lifetime.
+    private String rememberedOwner() {
+        try {
+            java.io.File file = new java.io.File(context.getFilesDir(), "p2p-owner");
+            if (!file.isFile()) return null;
+            String text = new String(java.nio.file.Files.readAllBytes(file.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8).trim();
+            return text.matches("([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}") ? text : null;
+        } catch (java.io.IOException | RuntimeException none) {
+            return null;
+        }
+    }
+
+    private void rememberOwner(String address) {
+        try {
+            java.io.File file = new java.io.File(context.getFilesDir(), "p2p-owner");
+            java.nio.file.Files.write(file.toPath(),
+                    address.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (java.io.IOException | RuntimeException ignored) {
+        }
     }
 
     private void fail(String reason) {
