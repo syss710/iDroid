@@ -1505,6 +1505,60 @@ uint32_t iterator_port(std::vector<int> items) {
   return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(items)));
 }
 
+int iterator_add(std::vector<int> items) { return g_iters.add(std::move(items)); }
+
+// A client that asks to hear about services being published is given the ones already there, and
+// then a message on its own port when another appears. A HID device a session creates is exactly
+// that case: without the announcement nobody attaches it, and its reports go nowhere.
+struct ServiceWatch {
+  int iterator;
+  uint64_t port;
+  Value matching;
+};
+std::mutex g_watch_lock;
+std::vector<ServiceWatch> g_service_watches;
+
+void announce_service(int node) {
+  std::vector<ServiceWatch> told;
+  {
+    std::lock_guard<std::mutex> guard(g_watch_lock);
+    for (const auto& w : g_service_watches) {
+      if (!matches(node, w.matching)) continue;
+      if (auto* list = g_iters.at(w.iterator)) list->items.push_back(node);
+      told.push_back(w);
+    }
+  }
+  for (const auto& w : told) {
+    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, static_cast<uint32_t>(w.port), 0, 0, 0};
+    ipc::kernel_send(w.port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+  }
+  if (!told.empty())
+    ILOG(kMissing, "IOKit announced %s to %zu watchers", g_nodes[node].name.c_str(), told.size());
+}
+
+// A HID device created while the system runs, parented where iOS parented the ones it made.
+int publish_hid_device(Value props, const std::string& name) {
+  int parent = -1;
+  for (size_t i = 0; i < g_nodes.size() && parent < 0; ++i)
+    if (g_nodes[i].cls == "IOHIDResource") parent = static_cast<int>(i);
+  if (parent < 0) return -1;
+  uint64_t top = 0;
+  for (const auto& n : g_nodes) top = std::max(top, n.id);
+  Node n;
+  n.name = name;
+  n.cls = "IOHIDEventDriver";
+  n.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props = std::move(props);
+  n.parent = parent;
+  int index = static_cast<int>(g_nodes.size());
+  g_nodes[parent].children.push_back(index);
+  g_nodes.push_back(std::move(n));
+  announce_service(index);
+  return index;
+}
+
 // ---- request reading ----------------------------------------------------------------------
 
 class Reader {
@@ -2265,10 +2319,12 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
 // The head unit's touch screen, declared with the CarPlay display it drives. Its contacts are
 // the car's, and they go to this service so the guest puts them on that display.
 HidService* carplay_touch_service() {
-  for (auto& h : g_hid)
-    if (g_nodes[h.node].name == "carplaytouch") return &h;
-  for (size_t i = 0; i < g_nodes.size(); ++i)
-    if (g_nodes[i].name == "carplaytouch") return hid_service(static_cast<int>(i));
+  for (const char* wanted : {"carplayscreen", "carplaytouch"}) {
+    for (auto& h : g_hid)
+      if (g_nodes[h.node].name == wanted) return &h;
+    for (size_t i = 0; i < g_nodes.size(); ++i)
+      if (g_nodes[i].name == wanted) return hid_service(static_cast<int>(i));
+  }
   return nullptr;
 }
 
@@ -3322,10 +3378,31 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
           std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
           g_virtual_touch = {true, max_x, max_y, {false, false}, uuid};
         }
-        // The guest asks a HID service for the display its contacts belong to, and the car just
-        // said which one that is: put it where it is looked for.
-        if (!uuid.empty()) attach_display_uuid(uuid);
-        ILOG(kMissing, "virtual touch screen %ux%u display=%s", max_x, max_y, uuid.c_str());
+        // The device is made now, while the session runs, and announced: iOS decides which
+        // display a HID service drives when it registers the service, so this is the only moment
+        // at which the car's screen can be attached to the CarPlay display it belongs to.
+        {
+          Value props;
+          auto put = [&](const char* key, Value v) { props.dict.emplace_back(key, std::move(v)); };
+          auto num = [](uint64_t n) { Value v; v.t = Value::kNumber; v.num = n; return v; };
+          auto str = [](const std::string& t) { Value v; v.t = Value::kString; v.s = t; return v; };
+          auto yes = [](bool b) { Value v; v.t = Value::kBool; v.num = b ? 1 : 0; return v; };
+          put("IOClass", str("IOHIDEventDriver"));
+          put("IOProviderClass", str("IOHIDInterface"));
+          put("IOUserClientClass", str("IOHIDEventServiceUserClient"));
+          put("HIDServiceSupport", yes(true));
+          put("Built-In", yes(false));
+          put("Transport", str("AirPlay"));
+          put("Product", str("CarPlay Touch"));
+          put("Manufacturer", str("Apple Inc."));
+          put("PrimaryUsagePage", num(0x0D));
+          put("PrimaryUsage", num(0x04));
+          put("DisplayIntegrated", yes(false));
+          if (!uuid.empty()) put("displayUUID", str(uuid));
+          int device = publish_hid_device(std::move(props), "carplayscreen");
+          ILOG(kMissing, "virtual touch screen %ux%u display=%s device=%d", max_x, max_y,
+               uuid.c_str(), device);
+        }
         return 0;
       }
       if (d->s.size() != sizeof descriptor || memcmp(d->s.data(), descriptor, sizeof descriptor))
@@ -3537,7 +3614,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                      type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
         found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
-      out.ports.push_back(iterator_port(found));
+      {
+        const int iterator = iterator_add(found);
+        if (rq.nports >= 1) {
+          std::lock_guard<std::mutex> guard(g_watch_lock);
+          g_service_watches.push_back({iterator, rq.ports[0], m});
+        }
+        out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, iterator));
+      }
       return true;
     }
     case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)
