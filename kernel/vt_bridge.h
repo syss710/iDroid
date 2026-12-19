@@ -7,6 +7,7 @@
 #include "log.h"
 #include "vm.h"
 #include <algorithm>
+#include <atomic>
 #include <limits>
 
 namespace idroid {
@@ -174,6 +175,8 @@ inline int64_t bridge(const uint64_t* a) {
   bool first = stream.session != f.session || stream.width != f.width || stream.height != f.height;
   if (first) {
     logf("vt: %s requesting AVC %ux%u", g_exe_path, unsigned(f.width), unsigned(f.height));
+    iosurface::screen_width.store(static_cast<uint32_t>(f.width), std::memory_order_relaxed);
+    iosurface::screen_height.store(static_cast<uint32_t>(f.height), std::memory_order_relaxed);
     stream.session = f.session;
     stream.width = f.width;
     stream.height = f.height;

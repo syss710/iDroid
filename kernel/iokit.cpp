@@ -3431,6 +3431,23 @@ int32_t touch_screen_report(const std::string& report) {
     mx = g_virtual_touch.max_x ? g_virtual_touch.max_x : 1;
     my = g_virtual_touch.max_y ? g_virtual_touch.max_y : 1;
   }
+  // The head unit maps its contacts into the picture it was sent, not into the range its device
+  // declares, and the two need not agree: a car that asks for a 2086x948 stream while its
+  // descriptor says 2312x948 sent every touch about a tenth short in x, which left the icons on
+  // the right of its home screen out of reach - points that landed between them. The picture is
+  // what the guest lays its screen out in, so the contact is read in the picture's units.
+  {
+    uint32_t sw = 0, sh = 0;
+    if (iosurface::screen_size(&sw, &sh) && sw && sh && (sw != mx || sh != my)) {
+      static bool told = false;
+      if (!told) {
+        told = true;
+        logf("vt: car's contacts read in its picture %ux%u, not the device's %ux%u", sw, sh, mx, my);
+      }
+      mx = sw;
+      my = sh;
+    }
+  }
   const uint64_t now = now_ns();
   iosurface::note_touch(now);  // the frame that shows this contact is some time away; vt says how long
   for (uint32_t finger = 0; finger < 2; ++finger) {

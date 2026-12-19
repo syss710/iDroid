@@ -10,6 +10,7 @@
 // its own copy of a surface it draws into, and a CPU's lock of the surface (the lock trap) is
 // where that copy reaches the pixels.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -110,5 +111,18 @@ bool ram_planes(uint64_t y, uint64_t y_bytes, uint64_t uv, uint64_t uv_bytes, in
 // to be drawn or slow to be encoded, and this says which.
 void note_touch(uint64_t host_ns);
 uint64_t last_touch();
+
+// The size of the picture the guest is encoding for the car. The head unit maps its contacts into
+// the frame it was sent rather than into the range its HID descriptor declares, and the two need
+// not agree, so a contact has to be read in the picture's units.
+inline std::atomic<uint32_t> screen_width{0}, screen_height{0};
+inline bool screen_size(uint32_t* w, uint32_t* h) {
+  const uint32_t cw = screen_width.load(std::memory_order_relaxed);
+  const uint32_t ch = screen_height.load(std::memory_order_relaxed);
+  if (!cw || !ch) return false;
+  *w = cw;
+  *h = ch;
+  return true;
+}
 
 }  // namespace idroid::iosurface

@@ -602,6 +602,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
+  // --log load: what starts, and who asked for it. A tap that opens nothing tells us nothing by
+  // itself - the launch happens in another process (SpringBoard asks launchd, launchd forks us) -
+  // so the only way to tell "the app never started" from "it started and never drew" is this line.
+  ILOG(kLoad, "exec %s (pid %d, parent %d)", resolved, self_pid(), self().ppid);
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
