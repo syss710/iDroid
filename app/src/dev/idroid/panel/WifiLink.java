@@ -529,6 +529,17 @@ final class WifiLink {
             security = AccessoryJoin.securityOf();
             ssidBytes = carSsid.getBytes(StandardCharsets.UTF_8);
             if (ssidBytes.length > 32) ssidBytes = FALLBACK_SSID;
+        } else if (carSsid != null && AccessoryJoin.groupIpv4Of() != null) {
+            // A Wi-Fi Direct group joined as a client has no LinkProperties to hand over, but the
+            // guest still has to be told it is on that group and which address it holds there -
+            // that is what wifid reads to consider itself joined.
+            props = null;
+            caps = null;
+            associated = true;
+            powered = true;
+            security = AccessoryJoin.securityOf();
+            ssidBytes = carSsid.getBytes(StandardCharsets.UTF_8);
+            if (ssidBytes.length > 32) ssidBytes = FALLBACK_SSID;
         }
 
         // On the head unit's network there is no WifiInfo for it to describe: the link
@@ -560,7 +571,18 @@ final class WifiLink {
         byte[] ip4 = new byte[4];
         byte[] mask4 = new byte[4];
         byte[] gw4 = new byte[4];
-        if (associated && props != null) {
+        byte[] group4 = AccessoryJoin.groupIpv4Of();
+        if (associated && group4 != null) {
+            ip4 = group4;
+            int prefix = Math.max(0, Math.min(32, AccessoryJoin.groupPrefixOf()));
+            int m = prefix == 0 ? 0 : (int) (0xffffffffL << (32 - prefix));
+            mask4[0] = (byte) ((m >>> 24) & 0xff);
+            mask4[1] = (byte) ((m >>> 16) & 0xff);
+            mask4[2] = (byte) ((m >>> 8) & 0xff);
+            mask4[3] = (byte) (m & 0xff);
+            InetAddress owner = AccessoryJoin.groupOwnerOf();
+            if (owner instanceof Inet4Address) gw4 = owner.getAddress();
+        } else if (associated && props != null) {
             for (LinkAddress la : props.getLinkAddresses()) {
                 InetAddress addr = la.getAddress();
                 if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {

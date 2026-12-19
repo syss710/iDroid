@@ -42,6 +42,7 @@ final class AccessoryP2p implements AutoCloseable {
     private String wanted;
     private boolean asking, connected;
     private String tried;
+    private long triedAt;
 
     // The car gives up on a group that nobody joins within its own patience; this matches it.
     private final Runnable timeout = () -> {
@@ -131,8 +132,13 @@ final class AccessoryP2p implements AutoCloseable {
     }
 
     private void connect(String address, String name) {
-        if (address == null || address.equals(tried)) return;
+        if (address == null) return;
+        // Tried before and nothing came of it: retried, but not in a tight loop - the car rejects a
+        // second negotiation while the first is still running.
+        long now = System.currentTimeMillis();
+        if (address.equals(tried) && now - triedAt < 2500) return;
         tried = address;
+        triedAt = now;
         try {
             WifiP2pConfig config = new WifiP2pConfig();
             config.deviceAddress = address;
@@ -209,6 +215,11 @@ final class AccessoryP2p implements AutoCloseable {
         main.removeCallbacks(timeout);
         sink.failed(reason);
         close();
+    }
+
+    // True while this side is a client of the group it was asked to join.
+    boolean joined() {
+        return connected;
     }
 
     @Override public void close() {

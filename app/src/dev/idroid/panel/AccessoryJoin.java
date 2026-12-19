@@ -47,6 +47,12 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // be a link-local IPv6 address that only belongs to the car's own group interface, so an IPv4
     // address for the same head unit is preferred there - see ready().
     private boolean ownNetwork;
+    // The address a Wi-Fi Direct group gave this phone, reported to the guest in place of a
+    // LinkProperties it cannot be given: Android keeps that class's constructors private, and the
+    // guest only needs to be told which address it is on.
+    private byte[] groupIpv4;
+    private int groupPrefix;
+    private InetAddress groupOwner;
     // A network held for a session that has stopped talking is let go, whatever the Bluetooth
     // link does about it: the phone belongs back on its own network, and nothing here should
     // need the app to be restarted to get it there.
@@ -87,6 +93,10 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         if (held != null && held.ssid.equals(ssid) && held.port == port &&
                 java.util.Objects.equals(held.endpoint, endpoint))
             return;  // the same start said twice: leave the session it already holds alone
+        // A car that recreates its group keeps announcing a new name every half minute. Once this
+        // phone is a client of that group, the later announcements are its own retries and must not
+        // pull the group down: joining again from scratch each round is what loses the race.
+        if (held != null && held.group != null && held.group.joined()) return;
         stop(null);
         AccessoryJoin join =
                 new AccessoryJoin(context.getApplicationContext(), ssid, psk == null, endpoint, port);
@@ -233,6 +243,12 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // leaves through it. Reported like any joined network, so the guest is told the link is up.
     @Override public void joined(String iface, InetAddress self, InetAddress owner) {
         if (current != this) return;
+        if (self instanceof Inet4Address) {
+            byte[] raw = self.getAddress();
+            if (raw != null && raw.length == 4) groupIpv4 = raw;
+            groupPrefix = prefixOf(iface);
+            groupOwner = owner;
+        }
         // No LinkProperties is built here: Android keeps its constructors private, and the group's
         // subnet is already in the host's routing table, so the guest's connection to the car leaves
         // through it without any link being published on its behalf. What the guest is told about
@@ -310,6 +326,37 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     @Override public void removed(String instance) {
         // The endpoint went away: the route stays until the network does, so a poll interval
         // does not tear the session down and set it up again.
+    }
+
+    // The IPv4 address and prefix of the group this phone joined as a Wi-Fi Direct client, and the
+    // car's own address on it; null until such a group is joined.
+    static byte[] groupIpv4Of() {
+        AccessoryJoin join = current;
+        return join == null ? null : join.groupIpv4;
+    }
+
+    static int groupPrefixOf() {
+        AccessoryJoin join = current;
+        return join == null ? 0 : join.groupPrefix;
+    }
+
+    static InetAddress groupOwnerOf() {
+        AccessoryJoin join = current;
+        return join == null ? null : join.groupOwner;
+    }
+
+    private static int prefixOf(String iface) {
+        try {
+            for (java.net.NetworkInterface nic : java.util.Collections.list(
+                    java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (nic.getName() == null || !nic.getName().equals(iface)) continue;
+                for (java.net.InterfaceAddress address : nic.getInterfaceAddresses()) {
+                    if (address.getAddress() instanceof Inet4Address) return address.getNetworkPrefixLength();
+                }
+            }
+        } catch (java.io.IOException | RuntimeException ignored) {
+        }
+        return 24;
     }
 
     @Override public void lost(String reason) { main.post(() -> { if (current == this) stop(reason); }); }
