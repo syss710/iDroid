@@ -3393,16 +3393,15 @@ int32_t touch_screen_report(const std::string& report) {
     }
     return kIOReturnNoDevice;
   }
-  static unsigned shown = 0;
-  if (shown < 3) {
-    ++shown;
-    char head[3 * 12 + 1] = {};
-    for (size_t i = 0; i < report.size() && i < 12; ++i) {
-      static const char digits[] = "0123456789abcdef";
-      head[2 * i] = digits[(static_cast<uint8_t>(report[i]) >> 4) & 15];
-      head[2 * i + 1] = digits[static_cast<uint8_t>(report[i]) & 15];
-    }
-    ILOG(kMissing, "virtual touch screen report len=%zu: %s", report.size(), head);
+  {
+    // Every report, not the first few: a contact whose lift never arrives reads exactly like a
+    // finger held down, and which of the two it is decides whether a tap can be recognised.
+    char line[200];
+    int n = snprintf(line, sizeof line, "virtual touch screen report len=%zu:", report.size());
+    for (size_t i = 0; i < report.size() && n > 0 && n + 4 < static_cast<int>(sizeof line); ++i)
+      n += snprintf(line + n, sizeof line - static_cast<size_t>(n), " %02x",
+                    static_cast<uint8_t>(report[i]));
+    ILOG(kMissing, "%s", line);
   }
   {
     // Without a reader the contacts go nowhere, and nothing says so.
@@ -3443,6 +3442,7 @@ int32_t touch_screen_report(const std::string& report) {
     // The same clamp the panel's own contacts go through: a fraction of the panel.
     const float nx = static_cast<float>(x) / static_cast<float>(mx);
     const float ny = static_cast<float>(y) / static_cast<float>(my);
+    ILOG(kMissing, "  finger%u touching=%d x=%u y=%u", finger, touching ? 1 : 0, x, y);
     HidHold hold;
     bool& down = g_virtual_touch.down[finger];
     if (touching && !down) {
