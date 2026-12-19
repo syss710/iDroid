@@ -124,12 +124,14 @@ void serve(int sock, uint8_t* base) {
       codec.close();
       const int fps = setting("debug.idroid.avc_fps", 30);
       const int bitrate = setting("debug.idroid.avc_bitrate", 0);
-      // A quarter bit per pixel per second, and no less than two megabits: what a car's access
-      // point carries. Measured on a 2.4 GHz channel-one hotspot - where a seven megabit stream
-      // arrived as fourteen to twenty-five frames a second at two hundred milliseconds of lag -
-      // two megabits arrives as twenty-seven to twenty-nine frames at sixty to a hundred.
+      // A quarter bit per pixel per second, and no less than three and a half megabits: what a
+      // car's access point carries. Measured on a 2.4 GHz channel-one hotspot, at 2086x948 and
+      // thirty frames: two megabits arrived as twenty-seven to twenty-nine frames at sixty to a
+      // hundred milliseconds of lag, three and a half as twenty-nine to thirty at thirty-four to
+      // a hundred and forty, and five as seventeen at four hundred - so the floor sits below the
+      // point where the link starts dropping frames.
       const long long auto_bitrate =
-          std::clamp<long long>(static_cast<long long>(f.width) * f.height * fps / 32, 2000000, 8000000);
+          std::clamp<long long>(static_cast<long long>(f.width) * f.height * fps / 32, 3500000, 8000000);
       if (!codec.open(f.width, f.height, fps, bitrate ? bitrate : static_cast<int>(auto_bitrate))) {
         AVC_LOG("hardware encoder unavailable %ux%u", f.width, f.height);
         break;
