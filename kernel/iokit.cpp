@@ -3163,10 +3163,113 @@ void* deliver_buttons(void*) {
   }
 }
 
+// The head unit's own touch screen: a virtual HID device it asks for over AirPlay, whose
+// reports are the car's touches. It belongs to the guest's digitizer like the panel's does.
+struct VirtualTouch {
+  bool created = false;
+  uint32_t max_x = 0, max_y = 0;
+  bool down[2] = {false, false};
+};
+std::mutex g_virtual_touch_lock;
+VirtualTouch g_virtual_touch;
+
+// A head unit's touch screen is described by its own report descriptor: Usage Page Digitizer,
+// Usage Touch Screen, and the axis maxima that say how wide its contacts are reported. Those
+// maxima are all this port needs to place a contact on the guest's own panel.
+bool touch_screen_maxima(const std::string& d, uint32_t* max_x, uint32_t* max_y) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(d.data());
+  const size_t n = d.size();
+  if (n < 8 || p[0] != 0x05 || p[1] != 0x0d || p[2] != 0x09 || p[3] != 0x04) return false;
+  auto maximum_before = [&](uint8_t usage, uint32_t* out) {
+    for (size_t i = 1; i + 1 < n; ++i) {
+      if (p[i] != 0x09 || p[i + 1] != usage) continue;
+      for (size_t k = i; k-- > 0;) {
+        if (p[k] == 0x26 && k + 2 < n) {
+          *out = static_cast<uint32_t>(p[k + 1]) | static_cast<uint32_t>(p[k + 2]) << 8;
+          return true;
+        }
+        if (i - k > 10) break;
+      }
+    }
+    return false;
+  };
+  return maximum_before(0x30, max_x) && maximum_before(0x31, max_y);
+}
+
+// A report carries one six-byte record per finger: a status byte, the touch bit and seven pad
+// bits, then the position in the units the descriptor declared.
+int32_t touch_screen_report(const std::string& report) {
+  HidService* panel;
+  {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    panel = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+    // The guest's own touch screen only becomes a service here once something has talked to it.
+    // The car's contacts are the first thing that might, so make the service for its node.
+    for (size_t i = 0; !panel && i < g_nodes.size(); ++i) {
+      const Value* page = g_nodes[i].props.get("PrimaryUsagePage");
+      const Value* use = g_nodes[i].props.get("PrimaryUsage");
+      if (!page || !use || page->t != Value::kNumber || use->t != Value::kNumber) continue;
+      if (page->integer() == kUsagePageDigitizer && use->integer() == kUsageTouchScreen)
+        panel = hid_service(static_cast<int>(i));
+    }
+  }
+  if (!panel) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      logf("vt: no digitizer service to place the car's contacts on");
+    }
+    return kIOReturnNoDevice;
+  }
+  static unsigned shown = 0;
+  if (shown < 3) {
+    ++shown;
+    char head[3 * 12 + 1] = {};
+    for (size_t i = 0; i < report.size() && i < 12; ++i) {
+      static const char digits[] = "0123456789abcdef";
+      head[2 * i] = digits[(static_cast<uint8_t>(report[i]) >> 4) & 15];
+      head[2 * i + 1] = digits[static_cast<uint8_t>(report[i]) & 15];
+    }
+    ILOG(kMissing, "virtual touch screen report len=%zu: %s", report.size(), head);
+  }
+  uint32_t mx, my;
+  {
+    std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
+    if (!g_virtual_touch.created) return kIOReturnNoDevice;
+    mx = g_virtual_touch.max_x ? g_virtual_touch.max_x : 1;
+    my = g_virtual_touch.max_y ? g_virtual_touch.max_y : 1;
+  }
+  const uint64_t now = now_ns();
+  for (uint32_t finger = 0; finger < 2; ++finger) {
+    const size_t at = static_cast<size_t>(finger) * 6;
+    if (report.size() < at + 6) break;
+    const auto* r = reinterpret_cast<const uint8_t*>(report.data()) + at;
+    const bool touching = (r[1] & 1) != 0;
+    const uint32_t x = static_cast<uint32_t>(r[2]) | static_cast<uint32_t>(r[3]) << 8;
+    const uint32_t y = static_cast<uint32_t>(r[4]) | static_cast<uint32_t>(r[5]) << 8;
+    // The same clamp the panel's own contacts go through: a fraction of the panel.
+    const float nx = static_cast<float>(x) / static_cast<float>(mx);
+    const float ny = static_cast<float>(y) / static_cast<float>(my);
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    bool& down = g_virtual_touch.down[finger];
+    if (touching && !down) {
+      down = true;
+      touch_from_host(*panel, finger, 0, nx, ny, now);
+    } else if (touching) {
+      touch_from_host(*panel, finger, 1, nx, ny, now);
+    } else if (down) {
+      down = false;
+      touch_from_host(*panel, finger, 2, nx, ny, now);
+    }
+  }
+  return 0;
+}
+
 int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
                       const std::string& input) {
   switch (selector) {
-    case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
+    case 0: {
+      uint32_t max_x = 0, max_y = 0;  // Create: consumer control, one Menu bit followed by seven padding bits.
       constexpr uint8_t descriptor[] = {
         0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x40, 0x15, 0x00, 0x25, 0x01, 0x75,
         0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x01, 0xc0,
@@ -3174,13 +3277,23 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
       Value props;
       if (!parse_matching(input, &props)) return kIOReturnBadArgument;
       const Value* d = props.get("ReportDescriptor");
-      if (!d || d->t != Value::kData || d->s.size() != sizeof descriptor ||
-          memcmp(d->s.data(), descriptor, sizeof descriptor)) return kIOReturnUnsupported;
+      if (!d || d->t != Value::kData) d = props.get("hidDescriptor");  // AirPlay's virtual device
+      if (!d || d->t != Value::kData) return kIOReturnUnsupported;
+      // A touch screen: the head unit's own digitizer, so its contacts reach the guest.
+      if (touch_screen_maxima(d->s, &max_x, &max_y)) {
+        std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
+        g_virtual_touch = {true, max_x, max_y, {false, false}};
+        ILOG(kMissing, "virtual touch screen %ux%u", max_x, max_y);
+        return 0;
+      }
+      if (d->s.size() != sizeof descriptor || memcmp(d->s.data(), descriptor, sizeof descriptor))
+        return kIOReturnUnsupported;
       cn.home_button = true;
       return 0;
     }
     case 1: cn.home_button = false; return 0;  // Terminate
     case 2:  // HandleReport
+      if (input.size() == 12) return touch_screen_report(input);
       if (!cn.home_button) return kIOReturnNoDevice;
       if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
       return submit_button({scalars[0], (input[0] & 1) != 0});
