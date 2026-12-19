@@ -14,6 +14,36 @@ extern char g_exe_path[1024];
 }
 
 namespace idroid::vt {
+// How fast frames arrive and how long each one took to become a packet. CarPlay's smoothness is
+// this line: few frames a second means the guest is not drawing them, a long time per frame
+// means the encoder (or the copy into it) is what the display waits for.
+inline uint64_t micros_now() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000;
+}
+
+inline void frame_done(uint64_t micros) {
+  static uint64_t count = 0, since = 0, total = 0, worst = 0;
+  if (!log_on(Log::kFrames)) return;
+  const uint64_t now = micros_now();
+  if (!since) since = now;
+  ++count;
+  total += micros;
+  worst = std::max(worst, micros);
+  if (now - since < 1000000) return;
+  logf("vt: %llu frames in %llu ms, %llu us each, worst %llu us", (unsigned long long)count,
+       (unsigned long long)((now - since) / 1000), (unsigned long long)(total / count),
+       (unsigned long long)worst);
+  count = total = worst = 0;
+  since = now;
+}
+
+struct FrameClock {
+  uint64_t start = micros_now();
+  ~FrameClock() { frame_done(micros_now() - start); }
+};
+
 // Private ABI shared with guest/vt_bridge.c. The guest retains and locks
 // both planes through the synchronous first call.
 struct Frame {
@@ -121,6 +151,7 @@ inline int64_t bridge(const uint64_t* a) {
     return 0;
   }
   if (a[0] || a[2] != sizeof(Frame) || !vm::range_in_guest(a[1], sizeof(Frame))) return 1;
+  FrameClock clock;  // reported when this frame becomes a packet, or fails to
   Frame f{};
   auto* guest = reinterpret_cast<Frame*>(a[1]);
   memcpy(&f, guest, offsetof(Frame, idr));
