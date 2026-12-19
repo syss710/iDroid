@@ -14,6 +14,8 @@
 // phone's network, and a withdrawn endpoint stays closed until the session is set up again.
 
 #include <arpa/inet.h>
+#include <atomic>
+#include <ctime>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -41,6 +43,8 @@ namespace idroid::trap {
 // does not have, so the accessory's host index is answered as en0's.
 inline std::atomic<uint32_t> g_accessory_host_index{0};
 
+inline void note_accessory_activity();
+
 // A socket the app scoped to the accessory's network is the CarPlay conversation itself. What
 // the guest says on it is the only place its side of that conversation appears: the daemons
 // that write it keep their logs in a format this port cannot read. Keep the first bytes.
@@ -51,6 +55,7 @@ inline unsigned g_accessory_sent[kAccessoryFds];
 
 inline void accessory_note_send(int fd, const void* p, size_t n) {
   if (fd < 0 || fd >= static_cast<int>(kAccessoryFds) || !g_accessory_fd[fd] || !n) return;
+  note_accessory_activity();  // a session that only talks is as alive as one that streams
   unsigned seen = g_accessory_sent[fd];
   if (seen >= kAccessoryDump) return;
   const auto* bytes = static_cast<const uint8_t*>(p);
@@ -121,6 +126,28 @@ inline void mark_accessory_seen() {
     (void)ignored;
     close(mark);
   }
+}
+
+// The accessory's network is in use while anything the guest says leaves on it. A CarPlay
+// sender's /feedback every two seconds while the screen is still is as much a live session as
+// a video stream, and only the mark's mtime tells the panel so: marking on connect alone let
+// the panel call a quiet session idle and drop the network under it, which the head unit sees
+// as the control connection timing out. Written at most every couple of seconds, because a
+// syscall per packet would cost more than the traffic it describes.
+inline void note_accessory_activity() {
+  static std::atomic<uint64_t> written{0};
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  const uint64_t last = written.load(std::memory_order_relaxed);
+  if (last && now - last < 2000000000ull) return;
+  written.store(now, std::memory_order_relaxed);
+  mark_accessory_seen();
+}
+
+inline void note_accessory_send(int fd) {
+  if (fd < 0 || fd >= static_cast<int>(kAccessoryFds) || !g_accessory_fd[fd]) return;
+  note_accessory_activity();
 }
 
 
@@ -264,7 +291,7 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   }
   if (bound) {
     g_accessory_host_index.store(index, std::memory_order_release);
-    mark_accessory_seen();
+    note_accessory_activity();
   }
   ILOG(kMissing, "accessory route: %s fd %d port %u -> index %u %s", ::idroid::g_exe_path, fd,
        ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port), index,

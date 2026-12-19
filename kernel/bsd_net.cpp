@@ -4452,6 +4452,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         r = send();
         if (r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
       }
+      // A datagram that left for the accessory is the session using its network: the panel
+      // holds the network on this evidence, and a still screen sends only the sender's probing.
+      if (r > 0) note_accessory_send(fd);
       *out = e ? Sys::fail(e) : lo_sent(addr, dgram, r, a[2]);
       return true;
     }
