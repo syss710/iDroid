@@ -226,6 +226,12 @@ inline int64_t bridge(const uint64_t* a) {
     planes.fd = -1;
   // Only a delivered Surface picture breaks the NV12 reference chain.
   // A rejected snapshot alone is not a reason to request another IDR.
+  // A frame whose surface is drawn over while it is copied holds half of each picture: that is
+  // what a tear is from the inside. Counted rather than prevented for now - the lock that should
+  // hold the owner off waits for the host most of the time (see the surface lock line), so how
+  // often it does not is the number this needs.
+  uint64_t seed_before = 0, seed_after = 0;
+  const bool seedable = iosurface::frame_seed(f.y, &seed_before);
   if (!stream.submit(first, switching || f.force, [&](bool sync) {
         require_idr = sync;
         return avc::with_encoded(f.width, f.height, reinterpret_cast<const uint8_t*>(f.y), f.y_stride,
@@ -234,6 +240,15 @@ inline int64_t bridge(const uint64_t* a) {
                                    converted = stream.convert(annex, f, packet);
                                  }, planes);
       })) return fail("MediaCodec");
+  if (seedable && iosurface::frame_seed(f.y, &seed_after) && seed_after != seed_before) {
+    static uint64_t torn = 0, told = 0;
+    ++torn;
+    if (told < 5 && log_on(Log::kFrames)) {
+      ++told;
+      logf("vt: frame %llu changed while it was copied (seed %llx -> %llx)",
+           (unsigned long long)torn, (unsigned long long)seed_before, (unsigned long long)seed_after);
+    }
+  }
   if (!converted || (require_idr && !f.idr)) return fail("access unit");
   memcpy(guest, &f, sizeof(f));
   if (first) logf("vt: initial AVC IDR %u bytes, SPS %u PPS %u",

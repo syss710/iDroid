@@ -99,6 +99,10 @@ void cpu_writes(uint32_t id);
 // addresses of a surface's planes for a copy-free read, and reports false when it has none,
 // which leaves the caller copying from the guest's own planes.
 uint64_t carplay_token(uint64_t y, uint64_t uv, uint64_t y_stride, uint64_t uv_stride);
+
+// The seed of the surface holding the frame at this plane address. A copy whose seed changes
+// underneath it holds half of two pictures - what a tear looks like from inside.
+bool frame_seed(uint64_t addr, uint64_t* seed);
 void carplay_encoded(uint64_t token);
 bool carplay_fallback(uint64_t y);
 bool carplay_scope(uint64_t mode);

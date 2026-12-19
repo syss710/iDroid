@@ -1613,6 +1613,13 @@ uint64_t carplay_token(uint64_t y, uint64_t uv, uint64_t y_stride, uint64_t uv_s
   return 0;
 }
 
+// The seed of the surface whose pixels start at this guest address. A copy that sees a different
+// seed afterwards has two pictures in it: the owner drew into the surface while it was read.
+bool frame_seed(uint64_t addr, uint64_t* seed) {
+  uint32_t id = 0;
+  return carplay_lookup(addr, &id, seed);
+}
+
 void carplay_encoded(uint64_t token) { (void)token; }
 
 bool carplay_scope(uint64_t mode) {

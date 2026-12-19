@@ -991,7 +991,40 @@ bool surface_ram(int* fd, uint64_t* size) {
   return true;
 }
 
-void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
+// --log frames: how long a CPU read of a surface waits for the host to hand its pixels over.
+// The encode path locks the car's screen once a frame, so a surface the GPU is still drawing is
+// exactly where a frame loses time - and, if the answer comes back early, where a picture can be
+// read half drawn (a tear). The lock itself is the host's: it answers after its own copy.
+void surface_lock(uint32_t id, bool read_only) {
+  if (!log_on(Log::kFrames)) {
+    any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u});
+    return;
+  }
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u});
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  const uint64_t us = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000);
+  const uint64_t now = static_cast<uint64_t>(t1.tv_sec) * 1000000ull + static_cast<uint64_t>(t1.tv_nsec) / 1000;
+  static std::mutex lock_mutex;
+  static uint64_t locks = 0, total_us = 0, worst_us = 0, since = 0, slow = 0;
+  uint64_t n = 0, total = 0, worst = 0, over = 0, span = 0;
+  {
+    std::lock_guard<std::mutex> hold(lock_mutex);
+    if (!since) since = now;
+    ++locks;
+    total_us += us;
+    worst_us = std::max(worst_us, us);
+    if (us >= 2000) ++slow;  // two milliseconds or more: the GPU had not finished
+    if (now - since < 1000000) return;
+    n = locks, total = total_us, worst = worst_us, over = slow, span = now - since;
+    locks = total_us = worst_us = slow = 0;
+    since = now;
+  }
+  logf("gpu: %llu surface locks in %llu ms, %.2f ms each, longest %.2f ms, %llu over 2 ms",
+       (unsigned long long)n, (unsigned long long)(span / 1000), total / 1e3 / (n ? n : 1),
+       worst / 1e3, (unsigned long long)over);
+}
 
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}) == 0; }
 
