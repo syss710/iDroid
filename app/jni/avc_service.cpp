@@ -124,10 +124,12 @@ void serve(int sock, uint8_t* base) {
       codec.close();
       const int fps = setting("debug.idroid.avc_fps", 30);
       const int bitrate = setting("debug.idroid.avc_bitrate", 0);
-      // A bit per frame pixel per second, halved: what a CarPlay-sized screen needs to look
-      // sharp, and what a car's access point can be expected to carry.
+      // A quarter bit per pixel per second, and no less than two megabits: what a car's access
+      // point carries. Measured on a 2.4 GHz channel-one hotspot - where a seven megabit stream
+      // arrived as fourteen to twenty-five frames a second at two hundred milliseconds of lag -
+      // two megabits arrives as twenty-seven to twenty-nine frames at sixty to a hundred.
       const long long auto_bitrate =
-          std::clamp<long long>(static_cast<long long>(f.width) * f.height * fps / 16, 2000000, 8000000);
+          std::clamp<long long>(static_cast<long long>(f.width) * f.height * fps / 32, 2000000, 8000000);
       if (!codec.open(f.width, f.height, fps, bitrate ? bitrate : static_cast<int>(auto_bitrate))) {
         AVC_LOG("hardware encoder unavailable %ux%u", f.width, f.height);
         break;
