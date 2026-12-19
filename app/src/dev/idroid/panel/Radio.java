@@ -201,6 +201,13 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   }
 
   private IncomingRfcomm incomingMux;
+  // The head unit's network is held for its traffic, not for the Bluetooth link: keep checking
+  // until the session lets go of it.
+  private final Runnable releaseCarplay = new Runnable() {
+    @Override public void run() {
+      if (!AccessoryJoin.releaseIfIdle(45000)) main.postDelayed(this, 15000);
+    }
+  };
   private IapSdp discovery;
   private BluetoothDevice iapPeer;
   private byte[] pendingAddress;
@@ -234,9 +241,10 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       public void onDisconnected() {
         releaseMulticast();
         main.removeCallbacks(iapTimeout);
-        // The wireless session rides on this link: with it gone the head unit's network is no
-        // longer the way to anything, and the phone belongs back on its own.
-        main.post(() -> AccessoryJoin.stop("车机蓝牙链路已断开"));
+        // The head unit closes this link itself once the Wi-Fi handoff is done, so its loss is
+        // not the end of the session; only an accessory nobody is reaching is let go.
+        main.removeCallbacks(releaseCarplay);
+        main.postDelayed(releaseCarplay, 45000);
         iapPeer=null;
         early.reset();
         discovery=null;

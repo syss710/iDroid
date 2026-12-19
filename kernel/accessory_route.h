@@ -106,6 +106,23 @@ inline uint32_t accessory_index() {
   return index;
 }
 
+// The panel lets go of the accessory's network when nothing has reached it for a while: the car
+// closes its Bluetooth bootstrap as soon as the Wi-Fi handoff is done, so that link ending says
+// nothing about the session, but a connection arriving is proof one is running.
+inline void mark_accessory_seen() {
+  char file[path::kMax + 32];
+  if (snprintf(file, sizeof file, "%s/../accessory-seen", path::root()) >=
+      static_cast<int>(sizeof file))
+    return;
+  int mark = open(file, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+  if (mark >= 0) {
+    const char seen = 1;
+    ssize_t ignored = write(mark, &seen, 1);
+    (void)ignored;
+    close(mark);
+  }
+}
+
 
 inline bool route_own_address(const sockaddr_storage& s) {
   if (s.ss_family == AF_INET) {
@@ -114,6 +131,28 @@ inline bool route_own_address(const sockaddr_storage& s) {
   }
   const auto& v6 = reinterpret_cast<const sockaddr_in6&>(s);
   return IN6_IS_ADDR_LOOPBACK(&v6.sin6_addr);
+}
+
+// The streams of the session are datagrams whose ports the head unit picks after the fact, so
+// there is no address to match in the published record. While a record is published the guest's
+// Wi-Fi is that network, so its datagrams leave through that interface.
+inline bool accessory_send_route(int fd, const sockaddr_storage& destination) {
+  const uint32_t index = accessory_index();
+  if (index <= 1) return true;
+  const auto family = destination.ss_family;
+  if (family != AF_INET && family != AF_INET6) return true;
+  if (route_own_address(destination)) return true;
+  const uint32_t host_index = htonl(index);
+  const int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+  const int unicast = family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF;
+  if (setsockopt(fd, level, unicast, &host_index, sizeof host_index) == 0) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      ILOG(kMissing, "accessory send route: %s fd %d -> index %u", ::idroid::g_exe_path, fd, index);
+    }
+  }
+  return true;
 }
 
 // Returns false when this is the accessory's endpoint and the socket could not be scoped to
@@ -223,7 +262,10 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
     g_accessory_fd[fd] = true;
     g_accessory_sent[fd] = 0;
   }
-  if (bound) g_accessory_host_index.store(index, std::memory_order_release);
+  if (bound) {
+    g_accessory_host_index.store(index, std::memory_order_release);
+    mark_accessory_seen();
+  }
   ILOG(kMissing, "accessory route: %s fd %d port %u -> index %u %s", ::idroid::g_exe_path, fd,
        ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port), index,
        bound ? "scoped" : "setsockopt failed");

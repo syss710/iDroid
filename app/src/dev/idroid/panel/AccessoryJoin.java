@@ -103,6 +103,19 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         if (reason != null) Log.i(TAG, "carplay network left: " + reason);
     }
 
+    // The head unit closes its Bluetooth bootstrap as soon as the Wi-Fi handoff is done, so that
+    // link ending says nothing about the session - and letting go there would tear down a
+    // running one. What the car's network is held for is its own traffic: the kernel marks each
+    // connection that reaches the head unit, so an unused network is the only one let go.
+    static boolean releaseIfIdle(long idleMs) {
+        AccessoryJoin join = current;
+        if (join == null) return true;
+        File seen = new File(join.home, "accessory-seen");
+        if (seen.isFile() && System.currentTimeMillis() - seen.lastModified() < idleMs) return false;
+        stop("车机网络上没有流量了");
+        return true;
+    }
+
     private void release() {
         discovery.close();
         lease.close();

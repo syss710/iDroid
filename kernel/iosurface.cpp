@@ -1598,11 +1598,25 @@ bool carplay_scope(uint64_t mode) {
 bool carplay_fallback(uint64_t y) {
   uint32_t id = 0;
   uint64_t seed = 0;
-  if (!carplay_lookup(y, &id, &seed)) return false;
+  if (!carplay_lookup(y, &id, &seed)) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      logf("vt: no surface holds the frame's planes");
+    }
+    return false;
+  }
   Local l;
   if (!local(id, &l)) return false;
-  // A surface the GPU works on in place has nothing to read out of the guest's memory.
-  return !word(l, kStOnGpu)->load();
+  // The GPU is handed the guest's own pages (pages_for_gpu), so what it draws is in the memory
+  // the plane addresses point at: a surface it works on in place can still be read.
+  const bool on_gpu = word(l, kStOnGpu)->load();
+  static bool told = false;
+  if (on_gpu && !told) {
+    told = true;
+    logf("vt: reading a frame the GPU drew in place");
+  }
+  return true;
 }
 
 bool ram_planes(uint64_t y, uint64_t y_bytes, uint64_t uv, uint64_t uv_bytes, int* fd,
