@@ -3428,6 +3428,43 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   return MACH_MSG_SUCCESS;
 }
 
+uint64_t port_key_of_name(uint32_t name) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || e->dead_urefs) return 0;
+  Port& p = g->ports[e->port];
+  if (p.kind != Kind::kNormal) return 0;
+  p.srights++;  // the key is a reference the kernel keeps: the name may go away first
+  return port_key(e->port);
+}
+
+uint64_t kernel_send_key(uint64_t dest_key, const uint8_t* msg, uint32_t size) {
+  IpcHold h;
+  const uint32_t dest = port_for_key(dest_key);
+  if (!dest) return MACH_SEND_INVALID_DEST;
+  // What kernel_send gets from a MAKE_SEND name: the sender's reference, for the message.
+  {
+    Port& p = g->ports[dest];
+    p.srights++;
+    p.mscount++;
+  }
+  uint32_t bits, id;
+  memcpy(&bits, msg, 4);
+  memcpy(&id, msg + 20, 4);
+  Msg* m;
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
+  if (r) return r;
+  m->sender_pid = 0;
+  m->sender_uid = m->sender_gid = 0;
+  m->sender_ruid = m->sender_rgid = 0;
+  m->sender_auid = -1;
+  m->sender_asid = 100000;
+  m->dest_right = R_SEND;
+  m->dest_send_port = dest;
+  enqueue(dest, m);
+  return MACH_MSG_SUCCESS;
+}
+
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);

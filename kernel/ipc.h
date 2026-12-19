@@ -210,6 +210,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
                      uint64_t reply_notifier = 0);
 
+// The port a name in the calling task stands for, as a key any task can use (a reference is
+// kept for it). 0 when the name is not a port. A queue's reader is not the process that fills
+// the queue, and that process cannot name the reader's port: it is addressed by key instead.
+uint64_t port_key_of_name(uint32_t name);
+// Sends a kernel-built message to a port by key, from whichever process calls it.
+uint64_t kernel_send_key(uint64_t dest_key, const uint8_t* msg, uint32_t size);
+
 // Create the initial notifier right in the kernel. kernel_send transfers it with
 // the registration reply. The watcher holds a weak key.
 uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);
