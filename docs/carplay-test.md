@@ -530,3 +530,50 @@ adb exec-out "run-as dev.idroid.panel.fork cat files/radio.log"
 adb exec-out "run-as dev.idroid.panel.fork sh -c 'od -An -tu1 files/network-v4; cat files/network-dns'"
 adb exec-out "cmd wifi status"
 ```
+
+### 16.1 同一局域网模式：SSID 带换行、端点地址不可达（2026-12-19 晚）
+
+当晚把 DiPlay 切到「现有 Wi-Fi / 同一局域网」，仍然是看得到车机、连不上会话。`files/radio.log` 里第一次看清了这条消息的原样：
+
+```
+19:09:13.884 carplay start: ssid=Redmi_7CA0
+     security=2 port=7000 endpoint=fe80::fc68:daff:febe:2825 passphrase=given
+```
+
+两件事同时暴露：
+
+1. **SSID 末尾多了一个换行**。`AccessoryStart.text()` 原来只截到 NUL，于是 `ssid` 实际是 `"Redmi_7CA0\n"`；`AccessoryNetwork.start()` 拿这个名字去申请 `WifiNetworkSpecifier`，而世上没有这个网络，请求永远不成立——日志上表现为 `carplay start:` 一行之后再无动静，车机侧 `tcpAccepted=0` 一直到超时。修法：`text()` 去掉行尾所有 `<= ' '` 的字节（cp90 / 1081）。
+2. **端点可能是 IPv6 链路本地**，与车机在 IP 层并不在同一个网上：从手机 `wlan0` 上 `ping6 fe80::fc68:daff:febe:2825` 100% 丢包，而同一台车机的 IPv4 `192.168.31.220` 可达（RTT 110–130 ms，局域网里偏高，原因未查）。车机自己的日志也写着 `wireless AirPlay listener attached bind=fe80::fc68:daff:febe:2825`、`wireless endpoint addressCount=1 family=IPv6`，说明它公布的是自己那张 P2P 组网上的地址。
+
+另外补了一条判断：车机点名的网如果就是手机当前在用的那张，就不该再去申请第二张（否则要么把原来那张顶掉，要么一分钟才回来，而车机早已等超时）。SSID 在 Android 13+ 对非本应用创建的网络会被抹成 `<unknown ssid>`，但面板同时握有 `NEARBY_WIFI_DEVICES` 与 `ACCESS_FINE_LOCATION`，直接用 `WifiManager.getConnectionInfo()` 比就行；因此 `AccessoryJoin` 里现在有两条判据：`alreadyOn(ssid)`（按名字）与 `reaches(endpoint)`（IPv4 端点落在当前网络网段内）。
+
+修完后的日志：
+
+```
+19:11:53 carplay wifi: ssid=Redmi_7CA0 … shape=1
+19:11:53 carplay network reused: Redmi_7CA0
+19:11:53 carplay start: ssid=Redmi_7CA0 security=2 port=7000 endpoint=192.168.31.220
+19:11:53 carplay network reused: Redmi_7CA0
+19:13    files/accessory-route 更新
+```
+
+端点已发布，但**会话仍然没有起来，而且这次不是我们挡住的**：车机一直 `tcpAccepted=0`；手机上 `ss -tan` 没有任何到 `192.168.31.220` 的连接；`files/ikernel.log` 里也搜不到这个地址。也就是**客体根本没有发起 AirPlay 连接**。下一步要么把内核的连接日志打开看清客体到底 open 了什么（`files/ikernel.log` 里目前没有 `net: en0` 那类行，说明那组 `--log` 开关没开），要么补上「把车机的 `_airplay._tcp` 公布给客体」那条没实现的路（见 [连接侧](carplay.md) 的已知限制）。
+
+### 16.2 `DIRECT-` 组为什么加不上，以及系统热点抢接口（2026-12-19 晚）
+
+**系统个人热点开着时，P2P 组根本建不出来。** 真我的「个人热点」把 SoftAP 放在 `wlan2` 上，P2P 拿不到接口：
+
+```
+WifiP2pNative: Failed to create P2p iface
+WifiP2pService: Interface resource is not available
+xcertplay-usb: Wi-Fi P2P create rejected code=2 reason=Wi-Fi P2P is busy
+```
+
+关掉个人热点之后立刻好转：`Wi-Fi P2P ready mode=ALIGNED_5_GHZ band=5 GHz channel=153 frequencyMHz=5765 verified=true`、`stage=HotspotReady`，手机也能在扫描结果里看到 `DIRECT-dp44fbf1327e80-ZsT4`（5765 MHz、RSSI −44、WPA2）。
+
+**但 `DIRECT-` 开头的组，`WifiNetworkSpecifier` 加不进去。** 三次尝试（18:30、18:39、19:05）都是：车机 `authenticated=true startRequests=1 tcpAccepted=0`，手机侧请求始终不成立，`reportedP2pClients=0`。而 18:34 那次能连上的 SSID 是 `DIRECT-dp44fbf1327e80-RUy3` —— 不是 `DIRECT-` 开头，形态更像 `WifiManager.startLocalOnlyHotspot` 生成的那套随机凭据（SoftAP），也就是说那次是热点形态而不是 P2P 组。所以「Wi-Fi Direct 能不能用」取决于 DiPlay 这一轮落到哪种后端，而不是 iDroid 这边的参数。
+
+两条出路，按确定性排序：
+
+1. **面板补 `WifiP2pManager` 加入**：`discoverPeers` 按 SSID 里的设备名认出 GO，再 `connect` 成 P2P 客户端。这条路与组叫什么名字无关，是唯一确定能走通的。
+2. 让 DiPlay 回到 SoftAP 形态（随机名 SSID 那套），现有 `WifiNetworkSpecifier` 路径直接可用。
