@@ -133,7 +133,10 @@ void serve(int sock, uint8_t* base) {
       // point where the link starts dropping frames.
       const long long auto_bitrate =
           std::clamp<long long>(static_cast<long long>(f.width) * f.height * fps / 32, 3500000, 8000000);
-      if (!codec.open(f.width, f.height, fps, bitrate ? bitrate : static_cast<int>(auto_bitrate))) {
+      const int effective = bitrate ? bitrate : static_cast<int>(auto_bitrate);
+      codec.setTransition(setting("debug.idroid.avc_transition_frames", 12),
+                          setting("debug.idroid.avc_transition_div", 2));
+      if (!codec.open(f.width, f.height, fps, effective)) {
         AVC_LOG("hardware encoder unavailable %ux%u", f.width, f.height);
         break;
       }

@@ -137,6 +137,16 @@ void HwAvc::close() {
   pps_.clear();
 }
 
+// The bitrate is one of the few things a running encoder takes: the requested refresh and the
+// frames after it are coded to a smaller budget, then the frame after them to the full one.
+void HwAvc::setBitrate(int bitrate) {
+  if (!codec_ || bitrate <= 0) return;
+  Format params(AMediaFormat_new(), AMediaFormat_delete);
+  if (!params) return;
+  AMediaFormat_setInt32(params.get(), "video-bitrate", bitrate);
+  AMediaCodec_setParameters(codec_, params.get());
+}
+
 bool HwAvc::fail(const char* stage, int code) {
   __android_log_print(ANDROID_LOG_WARN, "HwAvc", "%s: %s (%d)", name_, stage, code);
   close();
@@ -150,6 +160,8 @@ bool HwAvc::open(int width, int height, int fps, int bitrate, const char* codecN
   width_ = width;
   height_ = height;
   if (!bitrate) bitrate = std::clamp(width * height * fps / 8, 2000000, 40000000);
+  bitrate_ = bitrate;
+  transitionBitrate_ = transitionFrames_ ? bitrate_ / transitionDiv_ : 0;
   return configure(fps, bitrate, codecName, true, true) ||
          configure(fps, bitrate, codecName, true, false) ||
          configure(fps, bitrate, codecName, false, false);
@@ -235,6 +247,20 @@ bool HwAvc::encode(const uint8_t* y, int yStride, const uint8_t* uv, int uvStrid
   annexB.clear();
   if (!codec_ || !y || !uv || yStride < width_ || uvStride < width_ || ptsUs < 0 || timeoutMs <= 0)
     return fail("arguments");
+  // A screen that changes all at once is the one place this encoder overspends: the refresh it
+  // needs costs several times a frame's budget, and the link is paced, so what it overspends is
+  // delivered late - the car sits on the old picture while the queue drains, and touching again
+  // before it has drained adds to it. So for the refresh and the frames right after it, half the
+  // bitrate: the picture settles a little softer and arrives on time, and the whole screen is
+  // refreshed again a second later, which is where the detail comes back.
+  if (transitionFrames_ > 0 && transitionBitrate_ > 0) {
+    if (forceIdr && !first_) {
+      setBitrate(transitionBitrate_);
+      transitionLeft_ = transitionFrames_;
+    } else if (transitionLeft_ > 0 && --transitionLeft_ == 0) {
+      setBitrate(bitrate_);
+    }
+  }
   const auto begin = Clock::now();
   const auto deadline = begin + std::chrono::milliseconds(timeoutMs);
   auto remaining = [&] {

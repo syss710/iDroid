@@ -30,6 +30,12 @@ class HwAvc {
   // kilobytes on a three-and-a-half megabit link is three quarters of a second in which the
   // car shows nothing new. Zero keeps key frames.
   void setIntraRefresh(int frames) { intraRefresh_ = frames > 0 ? frames : 0; }
+  // How many frames after a requested key frame run at a fraction of the bitrate, and by what:
+  // the refresh of a changed screen is where this encoder spends more than the link can pace.
+  void setTransition(int frames, int divisor) {
+    transitionFrames_ = frames > 0 ? frames : 0;
+    transitionDiv_ = divisor > 0 ? divisor : 1;
+  }
   // Optional nonblocking reservation after a successful encode and reply.
   void prefetchInput();
   void close();
@@ -42,6 +48,9 @@ class HwAvc {
   std::unique_ptr<Events> events_;
   AMediaCodec* codec_ = nullptr;
   int intraRefresh_ = 0;
+  int bitrate_ = 0, transitionBitrate_ = 0, transitionFrames_ = 0, transitionLeft_ = 0;
+  int transitionDiv_ = 1;
+  void setBitrate(int bitrate);
   int64_t nextInput_ = -1;
   uint8_t* nextData_ = nullptr;
   std::size_t nextCapacity_ = 0;
