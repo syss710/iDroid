@@ -25,6 +25,11 @@ class HwAvc {
   bool encode(const uint8_t* y, int yStride, const uint8_t* uv, int uvStride,
               int64_t ptsUs, bool forceIdr, std::vector<uint8_t>& annexB, int timeoutMs = 80,
               Timing* timing = nullptr);
+  // Spread a refresh of the whole picture over this many frames instead of spending one key
+  // frame. A key frame is the one picture a bitrate cannot pay for in time: three hundred
+  // kilobytes on a three-and-a-half megabit link is three quarters of a second in which the
+  // car shows nothing new. Zero keeps key frames.
+  void setIntraRefresh(int frames) { intraRefresh_ = frames > 0 ? frames : 0; }
   // Optional nonblocking reservation after a successful encode and reply.
   void prefetchInput();
   void close();
@@ -36,6 +41,7 @@ class HwAvc {
   struct Events;
   std::unique_ptr<Events> events_;
   AMediaCodec* codec_ = nullptr;
+  int intraRefresh_ = 0;
   int64_t nextInput_ = -1;
   uint8_t* nextData_ = nullptr;
   std::size_t nextCapacity_ = 0;

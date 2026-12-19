@@ -188,6 +188,45 @@ inline void note_accessory_send(int fd, long bytes) {
                    (unsigned long long)over);
 }
 
+// What left for the accessory, whatever socket sent it: a session's streams are datagrams on a
+// socket the panel never saw, so the count has to sit in the routing decision itself. Bytes a
+// second next to the head unit's own count says which end is the narrow one.
+inline void note_accessory_egress(long bytes) {
+  struct Egress {
+    std::mutex lock;
+    uint64_t datagrams = 0, bytes = 0, since = 0, worst_us = 0, quiet = 0, last = 0;
+  };
+  static Egress egress;
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000;
+  uint64_t datagrams = 0, sent = 0, worst = 0, over = 0, span = 0;
+  {
+    std::lock_guard<std::mutex> hold(egress.lock);
+    if (!egress.since) egress.since = now;
+    ++egress.datagrams;
+    if (bytes > 0) egress.bytes += static_cast<uint64_t>(bytes);
+    if (egress.last && now > egress.last) {
+      const uint64_t gap = now - egress.last;
+      if (gap > egress.worst_us) egress.worst_us = gap;
+      if (gap >= 100000) ++egress.quiet;
+    }
+    egress.last = now;
+    if (now - egress.since >= 1000000) {
+      datagrams = egress.datagrams, sent = egress.bytes, worst = egress.worst_us, over = egress.quiet;
+      span = now - egress.since;
+      egress.datagrams = egress.bytes = egress.worst_us = egress.quiet = 0;
+      egress.since = now;
+    }
+  }
+  if (datagrams && ::idroid::log_on(::idroid::Log::kFrames))
+    ::idroid::logf("accessory: sent %llu datagrams, %llu bytes in %llu ms (%llu kbit/s), quiet max %llu ms, %llu over 100 ms",
+                   (unsigned long long)datagrams, (unsigned long long)sent,
+                   (unsigned long long)(span / 1000),
+                   (unsigned long long)(span ? sent * 8 / span : 0),
+                   (unsigned long long)(worst / 1000), (unsigned long long)over);
+}
+
 
 inline bool route_own_address(const sockaddr_storage& s) {
   if (s.ss_family == AF_INET) {
@@ -262,7 +301,7 @@ inline bool accessory_link_destination(const sockaddr_storage& s, uint32_t index
 // The streams of the session are datagrams whose ports the head unit picks after the fact, so
 // there is no address to match in the published record. While a record is published the guest's
 // Wi-Fi is that network, so its datagrams leave through that interface.
-inline bool accessory_send_route(int fd, const sockaddr_storage& destination) {
+inline bool accessory_send_route(int fd, const sockaddr_storage& destination, long bytes = 0) {
   const uint32_t index = accessory_index();
   if (index <= 1) return true;
   const auto family = destination.ss_family;
@@ -274,6 +313,13 @@ inline bool accessory_send_route(int fd, const sockaddr_storage& destination) {
   // that answers nothing, so while a session ran no name resolved and the apps that need one
   // (music, navigation) looked offline even though their connections would have worked.
   if (!accessory_link_destination(destination, index)) return true;
+  // Only what goes to the head unit itself is counted: the multicast a session is found on is
+  // small and is not the stream.
+  if (destination.ss_family == AF_INET) {
+    const auto& v4 = reinterpret_cast<const sockaddr_in&>(destination);
+    const uint32_t address = ntohl(v4.sin_addr.s_addr);
+    if ((address >> 28) != 0xE && (address >> 24) != 0xEF) note_accessory_egress(bytes);
+  }
   const uint32_t host_index = htonl(index);
   const int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
   const int unicast = family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF;

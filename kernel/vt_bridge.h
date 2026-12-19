@@ -257,6 +257,7 @@ inline int64_t bridge(const uint64_t* a) {
                                  }, planes);
       })) return fail("MediaCodec");
   if (watched) iosurface::frame_moved(f.y, f.y_stride, f.height);
+  if (watched) iosurface::frame_dump(f.y, f.y_stride, f.height);
   if (seedable && iosurface::frame_seed(f.y, &seed_after) && seed_after != seed_before) {
     static uint64_t torn = 0, told = 0;
     ++torn;
@@ -267,6 +268,21 @@ inline int64_t bridge(const uint64_t* a) {
     }
   }
   if (!converted || (require_idr && !f.idr)) return fail("access unit");
+  // A screen that changes all at once needs a key frame, and a key frame is the one picture the
+  // bitrate cannot pay for: what the encoder does instead is spend quality on it, and the frames
+  // after it are where the picture comes back. Sizes rather than a verdict, so the shape of it
+  // shows: a key frame much smaller than its content, then a run of ordinary frames.
+  {
+    static unsigned trail = 0;
+    const bool key = require_idr || f.force || f.idr;
+    if (key) trail = 12;
+    if (trail && log_on(Log::kFrames)) {
+      logf("vt: %s %zu bytes", key ? "key frame" : "after key frame", packet.size());
+      if (!key) --trail;
+    } else if (trail) {
+      --trail;
+    }
+  }
   memcpy(guest, &f, sizeof(f));
   if (first) logf("vt: initial AVC IDR %u bytes, SPS %u PPS %u",
                   unsigned(f.bytes), unsigned(f.sps_len), unsigned(f.pps_len));

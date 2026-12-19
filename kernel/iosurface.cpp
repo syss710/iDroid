@@ -1669,6 +1669,36 @@ void frame_moved(uint64_t y, uint64_t stride, uint64_t height) {
 
 void carplay_encoded(uint64_t token) { (void)token; }
 
+// The picture the encoder was handed, one file a frame, a quarter of its size each way. Blur that
+// is already in these frames came from the guest's own screen; blur that appears only after the
+// encoding is the encoder's. Dumping is what a marker file asks for (vtdump/on, in the app's
+// home, which is this process's working directory) and it stops when the marker is gone.
+void frame_dump(uint64_t y, uint64_t stride, uint64_t height) {
+  static std::atomic<uint32_t> written{0};
+  if (!y || stride < 16 || height < 16 || written.load() >= 4000) return;
+  if (access("vtdump/on", F_OK)) return;
+  const uint32_t w = static_cast<uint32_t>(stride / 4), h = static_cast<uint32_t>(height / 4);
+  if (!w || !h) return;
+  char path[64];
+  const uint32_t n = written.fetch_add(1);
+  if (!n) {
+    if (FILE* layout = fopen("vtdump/layout", "w")) {
+      fprintf(layout, "%u %u\n", w, h);
+      fclose(layout);
+    }
+  }
+  snprintf(path, sizeof path, "vtdump/f%05u.y", n);
+  FILE* f = fopen(path, "wb");
+  if (!f) return;
+  std::vector<uint8_t> row(w);
+  for (uint32_t r = 0; r < h; ++r) {
+    const uint8_t* from = reinterpret_cast<const uint8_t*>(y + static_cast<uint64_t>(r) * 4 * stride);
+    for (uint32_t c = 0; c < w; ++c) row[c] = from[c * 4];
+    fwrite(row.data(), 1, w, f);
+  }
+  fclose(f);
+}
+
 bool carplay_scope(uint64_t mode) {
   std::lock_guard guard(g_screen_lock);
   if (mode == 1) {

@@ -4492,7 +4492,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       // A datagram to the accessory leaves through the accessory's network while one is in use.
-      if (!e && a[4]) accessory_send_route(fd, addr.storage);
+      if (!e && a[4]) accessory_send_route(fd, addr.storage, a[2]);
       if (!e && !a[4] && a[2] && vm::range_in_guest(a[1], a[2]))
         accessory_note_send(fd, gp<const void>(a[1]), a[2]);
       auto send = [&] {

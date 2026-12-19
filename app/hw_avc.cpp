@@ -190,6 +190,7 @@ bool HwAvc::configure(int fps, int bitrate, const char* codecName, bool hints, b
     set("operating-rate", INT_MAX);
     set("latency", 0);
     set("bitrate-mode", 2); // CBR
+    if (intraRefresh_ > 0) set("intra-refresh-period", intraRefresh_);
     set("profile", 1);      // AVCProfileBaseline, no frame reordering
   }
   if (async) {

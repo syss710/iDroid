@@ -107,6 +107,8 @@ bool frame_seed(uint64_t addr, uint64_t* seed);
 // differs from the first means the surface was drawn into while the frame was read.
 void frame_shadow(uint64_t y, uint64_t stride, uint64_t height);
 void frame_moved(uint64_t y, uint64_t stride, uint64_t height);
+// One file a frame, a quarter size, when vtdump/on asks for it: the picture as the encoder got it.
+void frame_dump(uint64_t y, uint64_t stride, uint64_t height);
 void carplay_encoded(uint64_t token);
 bool carplay_fallback(uint64_t y);
 bool carplay_scope(uint64_t mode);
