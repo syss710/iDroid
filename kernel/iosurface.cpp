@@ -1442,6 +1442,20 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(&id, struct_in.data() + 0x98, 4);
       return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
     }
+    case 58: {  // GPU transactions still outstanding on a surface -> a list of them
+      // Nothing here issues work that finishes after the call returns: the scaler and the GPU
+      // host both finish a frame before they answer, and a copy is done when it says so. An
+      // empty list is then the truth, and it is what a caller polling for "is this surface
+      // still in the GPU's hands" needs - refusing the question made every frame look busy
+      // to whoever asked (it was the most called unimplemented selector we had).
+      if (in.size() != 5 || out.size() < 3) return kIOReturnBadArgument;
+      Local l;
+      if (!local(static_cast<uint32_t>(in[0]), &l)) return kIOReturnNotFound;
+      out.assign(3, 0);
+      static uint32_t asked = 0;
+      if (asked++ == 0) ILOG(kMissing, "IOSurface: transaction list, empty by construction (%s)", g_exe_path);
+      return 0;
+    }
     // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
     // timestamps, accelerator binding, notifications.
     case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:

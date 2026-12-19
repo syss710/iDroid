@@ -2431,13 +2431,14 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
-    // Data available: an empty message to the notification port.
-    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    // By key: the process that has the events is not the one that reads them.
-    if (d.notify_key) ipc::kernel_send_key(d.notify_key, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
-    else ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
-  }
+  // Every enqueue, not only the one that turns an empty queue into a full one: between our store
+  // and the reader's look at the head it can drain the queue and go back to waiting, and a report
+  // that is in the queue but unnoticed waits for the next one. A touch that arrives alone in an
+  // idle screen is exactly that case.
+  uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
+  // By key: the process that has the events is not the one that reads them.
+  if (d.notify_key) ipc::kernel_send_key(d.notify_key, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+  else ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
 }
 
 struct HidEventHeader {
