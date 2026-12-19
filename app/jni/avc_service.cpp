@@ -124,7 +124,7 @@ void serve(int sock, uint8_t* base) {
       codec.close();
       const int fps = setting("debug.idroid.avc_fps", 30);
       const int bitrate = setting("debug.idroid.avc_bitrate", 0);
-      codec.setIntraRefresh(setting("debug.idroid.avc_intra_refresh", 0));
+      codec.setIntraRefresh(setting("debug.idroid.avc_intra_refresh", 30));
       // A quarter bit per pixel per second, and no less than three and a half megabits: what a
       // car's access point carries. Measured on a 2.4 GHz channel-one hotspot, at 2086x948 and
       // thirty frames: two megabits arrived as twenty-seven to twenty-nine frames at sixty to a
