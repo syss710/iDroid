@@ -74,7 +74,7 @@
 | **3.5 Mbps** | 3202 kbps | 29.6 fps | 139 ms | 34 ms |
 | 5 Mbps | 2680 kbps | 17 fps | 414 ms | — |
 
-5 Mbps 这条链路吃不下：车机只收到 2.7 Mbps，帧率掉到 17，间隔 414 ms。换到 5 GHz 热点可以往上走。现场可调 `setprop debug.idroid.avc_bitrate 5000000`（`0` 表示回到自动值），下次码流重新配置时生效。
+5 Mbps 这条链路吃不下：车机只收到 2.7 Mbps，帧率掉到 17，间隔 414 ms。换到 5 GHz 热点可以往上走——DiPlay 的 Wi-Fi Direct 落到热点形态时实测 `5765 MHz / 信道 149`，会话 `27 fps / 3.1–4.9 Mbps`、`decode p50 7 ms`、`recoveries=0`，余量比 2.4 GHz 大得多，更高码率待测（见 [实测记录](carplay-test.md) 第 16 节）。现场可调 `setprop debug.idroid.avc_bitrate 5000000`（`0` 表示回到自动值），下次码流重新配置时生效。
 
 ## 实测状态
 

@@ -503,3 +503,30 @@ iAP2 的逐帧日志在 `files/radio.log`（每条前 64 字节、带毫秒时�
 ```sh
 adb exec-out "run-as dev.idroid.panel.fork cat files/radio.log"
 ```
+
+## 16. DiPlay 的 Wi-Fi Direct：P2P 组、热点形态与 5 GHz（2026-12-19）
+
+把 DiPlay 的连接方式从「车载热点」改成「Wi-Fi Direct」之后，会话时有时无，车机上的网易云音乐不联网。把三次尝试放在一起看就很清楚：
+
+| 时间 | 车机给的头 | 结果 | 依据 |
+| --- | --- | --- | --- |
+| 18:30 | `UHMLZX-…` | 未加入 | `carplay wifi:` 解出后无后续，手机仍在自家网 |
+| 18:34 | `GSMVZJ-…`，IP 192.168.49.106 | **成功** | `cmd wifi status` 显示 `Ephemeral=true`、`Requesting package name=dev.idroid.panel.fork` |
+| 18:39 | `DIRECT-dp44fbf1327e80-…` | 未加入 | 手机仍在 `Redmi_7CA0`；`carplay network left: 未找到车机热点或连接已取消` |
+
+**DiPlay 的 Wi-Fi Direct 有两副面孔。** 它先建 Wi-Fi Direct 的 P2P 组（车机自报 `p2pGroup=present owner=true sameGroup=true reportedP2pClients=0`，SSID 以 `DIRECT-` 开头）；这一轮连不上时它自己拆掉换热点形态再来一次（`teardown resource=wireless hotspot completed=true` → `stage=StartingHotspot`）。成功的那次 SSID 不是 `DIRECT-` 开头，说明那是热点形态。所以「有时能连、有时不行」不是随机——取决于这一轮落在哪种形态：热点形态必定能连，P2P 组必定连不上。
+
+**为什么 P2P 组连不上。** 面板的加入只有一条路：`WifiNetworkSpecifier`（把车机当成一个普通 AP 去关联，见 `AccessoryNetwork`）。整个仓库没有 `WifiP2pManager`。真 iPhone 能加 `DIRECT-` 组，是因为 iOS 自己的 Wi-Fi 栈按 P2P 客户端处理。补救有两种，都不急：一是加 `WifiP2pManager.connect`（要先 `discoverPeers` 从设备名认出 GO，DiPlay 只给 SSID 与口令，没有 GO 的设备地址，容易做成猜谜）；二是接受它的回落——实测约 20 秒后自己换成热点形态，代价只是首次连接慢一点。**目前按第二种走**，DiPlay 那边直接选「车载热点」更省事。
+
+**5 GHz 是这条路的好处。** 热点形态那次：`5765 MHz / 信道 149 / 1441 Mbps / RSSI −35`，落在车机的 `192.168.49.0/24` 网段。会话数字（DiPlay 的 `DiPlay-VideoStats`）：`rx=27.0fps shown=27.0fps kbps=3127→4872 maxGap=175→260ms recoveries=0 late=0`、`decode p50=7ms p90=9ms`、`touch2frame avg=47ms`、音频 OPUS 48 kHz `dropped=0 underruns=+0 authFailures=0`。手机侧编码 `mean≈6ms max≈24ms`。
+
+**但那次会话里有一段 1.8 秒没有出帧。** 车机先掉到 `14.8fps / 1133kbps / maxGap=546ms`，再 `18.8fps / maxGap=1788ms`，然后回到 27fps；同一时刻手机 `iDroidAvc … maxGap=1790267us`，而车机 `recoveries=0 late=0`。方向和第 13 节一致：**是客体侧一段没有产出帧，不是链路丢包**。
+
+**码率。** `debug.idroid.avc_bitrate=5000000` 已设上，但 `app/jni/avc_service.cpp` 只在 `reset`（流重建、分辨率变化）时读这个属性，所以必须重连一次会话才生效，日志里会有一行 `iDroidAvc: opened … bitrate=5000000`。5 GHz 上还没测过更高的码率，实测数字待补。
+
+**网易云不联网这条还没结案。** 静态读下来，车机那张网**不会**被当成客体的 en0：`kernel/bsd_if.cpp` 的 `net_if_info()` 用的是**宿主**的 `ipv4_source()`（会话期间就是蜂窝那条），`network-v4` 也由 `NetworkLink` 只发布默认网（VPN / 蜂窝 / 家里的 Wi-Fi），我们申请的车机网去掉了 `NET_CAPABILITY_INTERNET`，进不了这份名单。`AccessoryRoute` 只把 AirPlay 那一个端点钉在车机网上，别的连接照常走宿主默认网。所以按代码看，会话期间客体的普通流量应当走蜂窝。**要确认的是实测**：会话起来时宿主默认网是否真的切到蜂窝、`files/network-v4` 与 `files/network-dns` 是否跟着换成蜂窝的记录、以及客体有没有拿到解析器（`network_v4_matches_source()` 失配时内核干脆不给解析器）。会话在场时取这两条：
+
+```sh
+adb exec-out "run-as dev.idroid.panel.fork sh -c 'od -An -tu1 files/network-v4; cat files/network-dns'"
+adb exec-out "cmd wifi status"
+```
