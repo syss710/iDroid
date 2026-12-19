@@ -3258,6 +3258,15 @@ int32_t touch_screen_report(const std::string& report) {
     }
     ILOG(kMissing, "virtual touch screen report len=%zu: %s", report.size(), head);
   }
+  {
+    // Without a reader the contacts go nowhere, and nothing says so.
+    static bool told = false;
+    if (!told) {
+      told = true;
+      logf("vt: car's screen reader queue=%s port=%u", panel->queue ? "mapped" : "none",
+           panel->notify_port);
+    }
+  }
   uint32_t mx, my;
   {
     std::lock_guard<std::mutex> hold(g_virtual_touch_lock);
