@@ -131,6 +131,38 @@ bool accessory_link(NetIfInfo* out) {
   return out->addr != 0;
 }
 
+// A Wi-Fi Direct group the phone joined for an accessory is published here rather than in
+// accessory-if, because it is not the network the guest's own traffic leaves by. A group has no
+// upstream - the head unit answers nothing but the group - so a guest told its Wi-Fi is that
+// network sends its captive check from the group's address, out of a link that answers nothing:
+// wifid never finishes evaluating the network, iOS reports no internet, and every app that asks
+// the system whether it is online says no while its own connections would have worked.
+//
+// What AirPlay does need is for the group's address to be among en0's: it resolves the local
+// address of its session socket back to an interface, and an address that belongs to none is a
+// session it cannot place. So en0 keeps the phone's own address and default route, and the group
+// is listed next to it as an additional address - see net_rt_iflist().
+bool accessory_group(NetIfInfo* out) {
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../accessory-group", path::root());
+  FILE* f = fopen(file, "r");
+  if (!f) return false;
+  char line[128] = {};
+  const size_t n = fread(line, 1, sizeof line - 1, f);
+  fclose(f);
+  if (!n) return false;
+  unsigned a = 0, b = 0, c = 0, d = 0, prefix = 0;
+  if (sscanf(line, "%u.%u.%u.%u %u", &a, &b, &c, &d, &prefix) != 5) return false;
+  const uint8_t addr[4] = {static_cast<uint8_t>(a), static_cast<uint8_t>(b),
+                           static_cast<uint8_t>(c), static_cast<uint8_t>(d)};
+  memcpy(&out->addr, addr, 4);
+  const uint32_t shift = prefix >= 32 ? 0 : 32 - prefix;
+  out->mask = htonl(prefix == 0 ? 0 : 0xffffffffu << shift);
+  out->gateway = 0;
+  out->has_default = false;
+  return out->addr != 0;
+}
+
 NetIfInfo net_if_info() {
   NetIfInfo carried;
   if (accessory_link(&carried)) return carried;
@@ -324,6 +356,31 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
         memcpy(a + 12, &index, 2);
         put_sin6(a + 20, v6.mask, 0);
         put_sin6(a + 48, v6.addr, v6.addr[0] == 0xfe && (v6.addr[1] & 0xc0) == 0x80 ? kEn0Index : 0);
+      }
+    }
+    // A Wi-Fi Direct group held for an accessory is an additional en0 address, next to the phone's
+    // own: see accessory_group(). AirPlay resolves the local address of its session socket back to
+    // an interface, so the group's address has to be among en0's; what the guest is told about its
+    // Wi-Fi, and the default route it reaches the internet by, stay the phone's own network.
+    if (index == kEn0Index && (af == 0 || af == 2)) {
+      NetIfInfo group;
+      if (accessory_group(&group) && group.addr != info.addr) {
+        constexpr size_t amsg_len = 20 + 3 * 16;
+        size_t abase = out.size();
+        out.resize(abase + amsg_len, 0);
+        uint8_t* a = out.data() + abase;
+        uint16_t alen16 = static_cast<uint16_t>(amsg_len);
+        memcpy(a + 0, &alen16, 2);
+        a[2] = 5;     // RTM_VERSION
+        a[3] = 0x0c;  // RTM_NEWADDR
+        int32_t aaddrs = 0x04 | 0x20 | 0x80;  // RTA_NETMASK | RTA_IFA | RTA_BRD
+        memcpy(a + 4, &aaddrs, 4);
+        int32_t aflags = 0;
+        memcpy(a + 8, &aflags, 4);
+        memcpy(a + 12, &index, 2);
+        put_sin(a + 20, group.mask);
+        put_sin(a + 36, group.addr);
+        put_sin(a + 52, group.mask != UINT32_MAX ? group.addr | ~group.mask : group.addr);
       }
     }
   };
@@ -525,6 +582,14 @@ bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
   if (addr) *addr = info.addr;
   if (mask) *mask = info.mask;
   return info.addr != 0;
+}
+
+bool net_accessory_group_address(const void* v4) {
+  NetIfInfo group;
+  if (!v4 || !accessory_group(&group)) return false;
+  uint32_t address = 0;
+  memcpy(&address, v4, sizeof address);
+  return (address & group.mask) == (group.addr & group.mask);
 }
 
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {

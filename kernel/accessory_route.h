@@ -385,13 +385,32 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   const size_t bytes = family == AF_INET ? 4 : 16;
   const void* address = family == AF_INET ? static_cast<const void*>(&v4.sin_addr) : &v6.sin6_addr;
   const void* port = family == AF_INET ? static_cast<const void*>(&v4.sin_port) : &v6.sin6_port;
+  uint32_t index;
+  memcpy(&index, record + 23, sizeof index);
+  index = ntohl(index);
   // A published port of zero means every port on that address: the head unit picks its event and
   // data ports only after it has answered, and the guest has to reach those on the same link as
   // the one it dialled. Everything on the accessory's own address belongs to the accessory.
   const bool any_port = record[21] == 0 && record[22] == 0;
-  if (record[4] != bytes || memcmp(record + 5, address, bytes) ||
-      (!any_port && memcmp(record + 21, port, 2)))
-  {
+  const bool named = record[4] == bytes && !memcmp(record + 5, address, bytes);
+  const bool port_ok = any_port || !memcmp(record + 21, port, 2);
+  // The head unit repeats its message with whichever of its own addresses it feels like - the
+  // IPv4 one on its group, or the link-local IPv6 one - and the guest dials either. Only the
+  // address the panel published last was carried to the car; the other left on the phone's own
+  // network, where the head unit never sees it and waits the session out (measured: airplayd
+  // dialling 192.168.49.1:7000 while the record named fe80::..., "family 2 port 7000, published
+  // port 0", and no session at all). Anything on the accessory's own link is the accessory's.
+  bool on_link = false;
+  if (!named && port_ok && index > 1) {
+    if (family == AF_INET) {
+      uint32_t net = 0, mask = 0;
+      on_link = accessory_subnet(index, &net, &mask) &&
+                (ntohl(v4.sin_addr.s_addr) & mask) == net;
+    } else {
+      on_link = IN6_IS_ADDR_LINKLOCAL(&v6.sin6_addr);
+    }
+  }
+  if (!port_ok || !(named || on_link)) {
     // Another endpoint, but this is where a routing mistake would hide: the guest dialling
     // something the app published a different answer for.
     ILOG(kMissing, "accessory route: family %d port %u, published port %u", family,
@@ -404,9 +423,6 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   socklen_t type_len = sizeof type;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len)) return false;
 
-  uint32_t index;
-  memcpy(&index, record + 23, sizeof index);
-  index = ntohl(index);
   if (!index) {  // withdrawn: the session ended and nothing may reach it
     ILOG(kMissing, "accessory route: withdrawn, connect refused");
     return false;

@@ -53,6 +53,9 @@ bool is_anonymous_pipe(int fd);
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
+// True when this IPv4 address (network byte order) is on the Wi-Fi Direct group held for an
+// accessory: a network with no upstream, whose addresses the phone's own network cannot carry.
+bool net_accessory_group_address(const void* v4);
 void necp_route_event();
 bool necp_has_route_watch();
 void necp_route_tick();

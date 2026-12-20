@@ -4438,7 +4438,23 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else if (n == B_bind) *out = host(bind(fd, addr.ptr(), addr.len));
+        else if (n == B_bind) {
+          // A guest that binds its Wi-Fi address gets a source address the phone's own network
+          // cannot carry: the packet leaves on the default route naming another interface's
+          // address, and the internet drops it. The Wi-Fi Direct group held for an accessory has
+          // no upstream of its own, so that address is given up here and the default route picks
+          // the source instead - which is what lets the system's own reachability check succeed.
+          // A connection to the head unit is scoped to the group's interface before it leaves
+          // (accessory_route), so it still carries the group's address and still reaches the car.
+          if (addr.storage.ss_family == AF_INET &&
+              trap::net_accessory_group_address(
+                  &reinterpret_cast<sockaddr_in&>(addr.storage).sin_addr)) {
+            reinterpret_cast<sockaddr_in&>(addr.storage).sin_addr.s_addr = 0;
+            ILOG(kMissing, "net: %s bind gave up the group address, the phone's own net picks one",
+                 ::idroid::g_exe_path);
+          }
+          *out = host(bind(fd, addr.ptr(), addr.len));
+        }
         else *out = lo_connected(fd, addr, connect_socket(fd, addr));
       }
       return true;

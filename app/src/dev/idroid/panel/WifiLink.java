@@ -518,8 +518,11 @@ final class WifiLink {
         byte[] bssidBytes = FALLBACK_BSSID;
 
         // A head unit's own network stands in for the phone's while iOS is on it: it asked for
-        // that network over the car link, and wifid reads the association from this report.
-        LinkProperties car = AccessoryJoin.linkOf();
+        // that network over the car link, and wifid reads the association from this report. A
+        // Wi-Fi Direct group is the exception (AccessoryJoin.groupNetwork()): it has no way out, so
+        // only its name is taken and the address stays the one the phone's traffic really leaves by.
+        boolean group = AccessoryJoin.groupNetwork();
+        LinkProperties car = group ? null : AccessoryJoin.linkOf();
         String carSsid = AccessoryJoin.ssidOf();
         if (car != null && carSsid != null) {
             props = car;
@@ -529,13 +532,16 @@ final class WifiLink {
             security = AccessoryJoin.securityOf();
             ssidBytes = carSsid.getBytes(StandardCharsets.UTF_8);
             if (ssidBytes.length > 32) ssidBytes = FALLBACK_SSID;
-        } else if (carSsid != null && AccessoryJoin.groupIpv4Of() != null) {
-            // A Wi-Fi Direct group joined as a client has no LinkProperties to hand over. The name
-            // it is reported under is what makes the guest treat this as the car's network, but the
-            // address is kept from the phone's own network: the group has no way out, and a guest
-            // told it holds an address there sends its own traffic to a network with no upstream
-            // (Safari and every app stall). The car's endpoint is pinned separately, so it does not
-            // need this address to be reachable.
+        } else if (carSsid != null && (group || AccessoryJoin.groupIpv4Of() != null)) {
+            // The name it is reported under is what makes the guest treat this as the car's
+            // network, but the address is the one the phone's own traffic leaves by. A guest told
+            // it holds an address on a group with no upstream sends its captive check from there,
+            // the check never completes, wifid never evaluates the network and every app that asks
+            // the system whether it is online says no (Safari and the music app stall, while their
+            // own connections would have worked). The car's endpoint is pinned separately, so it
+            // does not need this address to be reachable.
+            LinkProperties own = ownLink(cm, active);
+            if (own != null) props = own;
             caps = null;
             associated = true;
             powered = true;
@@ -626,6 +632,17 @@ final class WifiLink {
         }
     }
 
+    // The link the phone's own traffic leaves by: the default network, whatever carries it. Null
+    // when there is none to read.
+    private static LinkProperties ownLink(ConnectivityManager cm, Network active) {
+        if (cm == null || active == null) return null;
+        try {
+            return cm.getLinkProperties(active);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     private void publishScansIfStarted() {
         synchronized (lock) {
             if (!started) return;
@@ -678,6 +695,39 @@ final class WifiLink {
         return pos;
     }
 
+    // The information elements a head unit's own network would carry: its name, the rates every
+    // 2.4 GHz access point advertises, the channel it is on, and WPA2-PSK. wifid reads them into
+    // the association's record; a network without them is one it does not go on to evaluate.
+    private static int packHeldIes(byte[] ssid, byte[] dst) {
+        int pos = 0;
+        if (pos + 2 + ssid.length > dst.length) return 0;
+        dst[pos++] = 0;  // SSID
+        dst[pos++] = (byte) ssid.length;
+        System.arraycopy(ssid, 0, dst, pos, ssid.length);
+        pos += ssid.length;
+        final byte[] rates = {(byte) 0x82, (byte) 0x84, (byte) 0x8b, (byte) 0x96,
+                              (byte) 0x0c, (byte) 0x12, (byte) 0x18, (byte) 0x24};
+        if (pos + 2 + rates.length > dst.length) return pos;
+        dst[pos++] = 1;  // Supported rates
+        dst[pos++] = (byte) rates.length;
+        System.arraycopy(rates, 0, dst, pos, rates.length);
+        pos += rates.length;
+        if (pos + 3 > dst.length) return pos;
+        dst[pos++] = 3;  // DS parameter set: channel 6
+        dst[pos++] = 1;
+        dst[pos++] = 6;
+        final byte[] rsn = {0x01, 0x00,                    // version 1
+                            0x00, 0x0f, (byte) 0xac, 0x04,  // group cipher: CCMP
+                            0x01, 0x00, 0x00, 0x0f, (byte) 0xac, 0x04,  // one pairwise: CCMP
+                            0x01, 0x00, 0x00, 0x0f, (byte) 0xac, 0x02,  // one akm: PSK
+                            0x00, 0x00};
+        if (pos + 2 + rsn.length > dst.length) return pos;
+        dst[pos++] = 48;  // RSN
+        dst[pos++] = (byte) rsn.length;
+        System.arraycopy(rsn, 0, dst, pos, rsn.length);
+        return pos + rsn.length;
+    }
+
     @SuppressWarnings("deprecation")
     private void publishScans() {
         List<ScanResult> raw = useHostPrivilege()
@@ -708,7 +758,26 @@ final class WifiLink {
                 return Integer.compare(b.level, a.level);
             }
         });
-        int count = Math.min(filtered.size(), MAX_SCAN_RESULTS);
+        // A network this app holds for a head unit is not in Android's scan results - a Wi-Fi Direct
+        // group is kept off that list - and wifid only evaluates a network it has a scan result for.
+        // Without one the association is recorded and never assessed: no reachability check is made,
+        // no verdict is stored for it, and every app that asks the system whether it is online is
+        // told no while its own connections would have worked. The entry is synthesized from what
+        // this app already reports for that network.
+        String held = AccessoryJoin.ssidOf();
+        byte[] heldSsid = null;
+        if (held != null && !held.isEmpty()) {
+            byte[] utf8 = held.getBytes(StandardCharsets.UTF_8);
+            if (utf8.length > 0 && utf8.length <= 32) heldSsid = utf8;
+            for (ScanResult sr : filtered) {
+                if (sr.SSID != null && sr.SSID.equals(held)) {
+                    heldSsid = null;  // the radio found it: its own entry is the better one
+                    break;
+                }
+            }
+        }
+        int count = Math.min(filtered.size(),
+                MAX_SCAN_RESULTS - (heldSsid != null ? 1 : 0)) + (heldSsid != null ? 1 : 0);
 
         int seq;
         synchronized (lock) {
@@ -722,6 +791,22 @@ final class WifiLink {
         byte[] ieBuf = new byte[MAX_SCAN_IE_BYTES];
         byte[] ssidField = new byte[32];
         for (int i = 0; i < count; i++) {
+            if (heldSsid != null && i == count - 1) {
+                b.putInt(-52);         // level, as the report gives it
+                b.putInt(2437);        // frequency: the 2.4 GHz channel a head unit's group uses
+                b.putShort((short) 0); // capability synthesized from security
+                b.put(SEC_WPA2_PSK);
+                b.put((byte) heldSsid.length);
+                java.util.Arrays.fill(ssidField, (byte) 0);
+                System.arraycopy(heldSsid, 0, ssidField, 0, heldSsid.length);
+                b.put(ssidField);
+                b.put(FALLBACK_BSSID, 0, 6);
+                int ieLen = packHeldIes(heldSsid, ieBuf);
+                b.putShort((short) ieLen);
+                if (ieLen > 0) b.put(ieBuf, 0, ieLen);
+                if (ieLen < MAX_SCAN_IE_BYTES) b.put(new byte[MAX_SCAN_IE_BYTES - ieLen]);
+                continue;
+            }
             ScanResult sr = filtered.get(i);
             b.putInt(sr.level);
             b.putInt(sr.frequency);

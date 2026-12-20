@@ -203,6 +203,19 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         return join == null ? null : join.link;
     }
 
+    // True when the network the head unit named is a Wi-Fi Direct group, joined either as an
+    // ordinary association or by negotiation. Such a group has no way out: the head unit's own p2p
+    // interface answers nothing but the group, and a ping sent out of it from the car is 100% loss.
+    // So the guest must not be told its Wi-Fi address is there. iOS sends its captive check from
+    // the address it believes its Wi-Fi has; the check never completes, wifid never evaluates the
+    // network, and every app that asks the system whether it is online says no - while their own
+    // connections would have worked. A session does not need it: the endpoint is pinned by
+    // interface, so the guest's connections to the car leave through the group whatever en0 says.
+    static boolean groupNetwork() {
+        AccessoryJoin join = current;
+        return join != null && join.ssid.startsWith("DIRECT-");
+    }
+
     static Network networkOf() {
         AccessoryJoin join = current;
         return join == null ? null : join.network;
@@ -265,6 +278,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private void release() {
         if (p2pFallback != null) main.removeCallbacks(p2pFallback);
         new File(home, "accessory-if").delete();
+        new File(home, "accessory-group").delete();
         if (group != null) {
             group.close();
             group = null;
@@ -369,11 +383,35 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
                 + (addr[3] & 255) + " " + prefix + " "
                 + (gw == null ? "0.0.0.0" : (gw[0] & 255) + "." + (gw[1] & 255) + "."
                         + (gw[2] & 255) + "." + (gw[3] & 255));
+        if (groupNetwork()) {
+            // A group has no upstream, so it must not become the address the guest's Wi-Fi has or
+            // the default route it reaches the internet by: its captive check would leave on a link
+            // that answers nothing, wifid would never finish evaluating the network and iOS would
+            // report no internet. en0 keeps the phone's own address and default route; the group's
+            // address is published next to it instead (kernel/bsd_if.cpp accessory_group()), which
+            // is all AirPlay needs to place the local address of its session socket.
+            writeGroup(addr, prefix);
+            RadioLog.log(TAG, "carplay en0 keeps the phone's network, group is additional: " + text);
+            return;
+        }
+        new File(home, "accessory-group").delete();
         try (java.io.FileWriter out = new java.io.FileWriter(new File(home, "accessory-if"))) {
             out.write(text);
         } catch (IOException | RuntimeException ignored) {
         }
         RadioLog.log(TAG, "carplay en0 follows the car: " + text);
+    }
+
+    // The group's own address, published for the kernel to list as an additional en0 address.
+    private void writeGroup(byte[] addr, int prefix) {
+        if (addr == null || addr.length != 4) return;
+        String text = (addr[0] & 255) + "." + (addr[1] & 255) + "." + (addr[2] & 255) + "."
+                + (addr[3] & 255) + " " + prefix;
+        new File(home, "accessory-if").delete();
+        try (java.io.FileWriter out = new java.io.FileWriter(new File(home, "accessory-group"))) {
+            out.write(text);
+        } catch (IOException | RuntimeException ignored) {
+        }
     }
 
     // The ordinary association did not take the group, so it is negotiated instead.
@@ -403,15 +441,11 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
                 + (self == null ? "-" : self.getHostAddress())
                 + " owner=" + (owner == null ? "-" : owner.getHostAddress())
                 + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress()));
-        // en0's report follows this group while it is held: see kernel/bsd_if.cpp accessory_link().
-        try (java.io.FileWriter out = new java.io.FileWriter(new File(home, "accessory-if"))) {
-            out.write(new String(groupIpv4 == null ? new byte[4] : groupIpv4,
-                    java.nio.charset.StandardCharsets.ISO_8859_1).isEmpty() ? "" :
-                    (groupIpv4[0] & 255) + "." + (groupIpv4[1] & 255) + "." + (groupIpv4[2] & 255)
-                            + "." + (groupIpv4[3] & 255) + " " + groupPrefix + " "
-                            + (groupOwner == null ? "0.0.0.0" : groupOwner.getHostAddress()));
-        } catch (IOException | RuntimeException ignored) {
-        }
+        // A group has no upstream, so it must not become the address the guest's Wi-Fi has or the
+        // default route it reaches the internet by - see groupNetwork(). en0 keeps the phone's own
+        // network, and the group's address is published next to it because AirPlay resolves the
+        // local address of its session socket back to an interface.
+        writeGroup(groupIpv4, groupPrefix);
         File seen = new File(home, "accessory-seen");
         try {
             if (!seen.isFile() || !seen.setLastModified(System.currentTimeMillis())) seen.createNewFile();
@@ -419,7 +453,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         }
         // The guest's own network stack only asks what en0 is when something changes on its side,
         // and joining a group here changes nothing it can see. One report makes it ask - and the
-        // answer is now the car's group (kernel/bsd_if.cpp accessory_link()).
+        // answer is the phone's own network, with the group listed beside it.
         WifiLink.refresh();
         // The car named its own address on that group (192.168.49.1, the owner). Pinning it is what
         // tells the guest where the accessory's AirPlay service is - the same one endpoint the
