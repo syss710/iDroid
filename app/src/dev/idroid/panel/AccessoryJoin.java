@@ -48,6 +48,10 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // be a link-local IPv6 address that only belongs to the car's own group interface, so an IPv4
     // address for the same head unit is preferred there - see ready().
     private boolean ownNetwork;
+    // The Wi-Fi Direct fallback: the group is an access point at the radio level, so an ordinary
+    // association is tried first and only a framework that refuses DIRECT- names ends up here.
+    private Runnable p2pFallback;
+    private boolean p2pStarted;
     // The address a Wi-Fi Direct group gave this phone, reported to the guest in place of a
     // LinkProperties it cannot be given: Android keeps that class's constructors private, and the
     // guest only needs to be told which address it is on.
@@ -115,12 +119,17 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         // A group named DIRECT- is refused by WifiNetworkSpecifier, so it is joined as a Wi-Fi
         // Direct client instead; every other name goes the ordinary access-point way.
         if (ssid.startsWith("DIRECT-")) {
-            join.group = new AccessoryP2p(context, join);
-            join.group.start(ssid);
-            // The framework refuses this phone's Wi-Fi Direct connects outright (ERROR, on this
-            // vendor's build), but a group is still an access point at the radio level. Suggested to
-            // the system as a plain network, it is joined the ordinary way if the user allows it.
+            // A group is still an access point at the radio level: suggest it to the system and let
+            // the ordinary association run first. Only if nothing comes of that within six seconds
+            // does this become a Wi-Fi Direct negotiation - which a vendor that refuses DIRECT-
+            // connects outright can still make impossible, but a 2.4 GHz group often just joins.
             join.suggest(ssid, psk);
+            final String group = ssid;
+            final String key = psk;
+            join.p2pFallback = () -> join.startP2p(group, key);
+            join.main.postDelayed(join.p2pFallback, 6000);
+            join.lease.start(ssid, psk == null ? "" : psk, true);
+            join.main.postDelayed(join.watchdog, 60000);
             return;
         }
         // A head unit in same-LAN mode (DiPlay's "Existing Wi-Fi / Same LAN", 0x4301 still carries
@@ -128,7 +137,14 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         // to join, and asking Android for a second local-only connection to the same SSID takes the
         // first one down where two cannot be held - or comes back a minute later, long after the car
         // started waiting. So that network is published as the car's instead, at once.
-        if (join.lease.alreadyOn(ssid) || join.lease.reaches(endpoint)) {
+        // The two reasons to reuse the phone's own network are not the same thing, and a wrong yes
+        // here leaves the car waiting for a join that never happened - so both are said out loud.
+        final boolean onIt = join.lease.alreadyOn(ssid);
+        final boolean reaches = join.lease.reaches(endpoint);
+        RadioLog.log(TAG, "carplay reuse? wanted=" + ssid + " current=" + join.lease.currentSsid()
+                + " onIt=" + onIt + " reaches=" + reaches
+                + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress()));
+        if (onIt || reaches) {
             RadioLog.log(TAG, "carplay network reused: " + ssid);
             join.ownNetwork = true;
             join.lease.reuseActive();
@@ -206,6 +222,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     }
 
     private void release() {
+        if (p2pFallback != null) main.removeCallbacks(p2pFallback);
         new File(home, "accessory-if").delete();
         if (group != null) {
             group.close();
@@ -220,6 +237,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
 
     @Override public void ready(Network network, LinkProperties properties) {
         if (current != this) return;
+        if (p2pFallback != null) main.removeCallbacks(p2pFallback);
         this.network = network;
         this.link = properties;
         // On the phone's own network the head unit sometimes names a link-local IPv6 address that
@@ -237,9 +255,16 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
             return;
         }
         if (endpoint instanceof Inet4Address) remember(endpoint, port);
+        // en0 has to describe the network the car is on, not the phone's own: the guest is told it
+        // is associated with the car here, and an en0 pointing elsewhere is a car it cannot reach
+        // even though the report says it is next to it. kernel/bsd_if.cpp accessory_link() reads it.
+        publishLink(properties);
         claim(endpoint, port);
         discovery.start(network);
         if (endpoint == null) main.postDelayed(this::gateway, 8000);
+        // The guest is told about the association here, on every path that joins a network - a
+        // report it never receives is a car it never dials.
+        WifiLink.refresh();
     }
 
     // Nothing else answered: the address the car named is the only one left to try, even if it is
@@ -277,6 +302,49 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // The car's Wi-Fi Direct group is up and this phone is a client of it. Nothing is pinned: the
     // group's subnet is already a route in Android's table, so the guest's own connection to the car
     // leaves through it. Reported like any joined network, so the guest is told the link is up.
+    // The address, prefix and default gateway of the joined network, in the one line the kernel
+    // reads for en0 while this session lasts.
+    private void publishLink(LinkProperties links) {
+        if (links == null) return;
+        byte[] addr = null, gw = null;
+        int prefix = 24;
+        for (android.net.LinkAddress la : links.getLinkAddresses()) {
+            InetAddress a = la.getAddress();
+            if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                addr = a.getAddress();
+                prefix = Math.max(0, Math.min(32, la.getPrefixLength()));
+                break;
+            }
+        }
+        if (addr == null) return;
+        for (android.net.RouteInfo ri : links.getRoutes()) {
+            InetAddress g = ri.getGateway();
+            if (ri.isDefaultRoute() && g instanceof Inet4Address) {
+                gw = g.getAddress();
+                break;
+            }
+        }
+        String text = (addr[0] & 255) + "." + (addr[1] & 255) + "." + (addr[2] & 255) + "."
+                + (addr[3] & 255) + " " + prefix + " "
+                + (gw == null ? "0.0.0.0" : (gw[0] & 255) + "." + (gw[1] & 255) + "."
+                        + (gw[2] & 255) + "." + (gw[3] & 255));
+        try (java.io.FileWriter out = new java.io.FileWriter(new File(home, "accessory-if"))) {
+            out.write(text);
+        } catch (IOException | RuntimeException ignored) {
+        }
+        RadioLog.log(TAG, "carplay en0 follows the car: " + text);
+    }
+
+    // The ordinary association did not take the group, so it is negotiated instead.
+    private void startP2p(String ssid, String psk) {
+        if (current != this || p2pStarted) return;
+        p2pStarted = true;
+        RadioLog.log(TAG, "carplay p2p fallback for " + ssid);
+        lease.close();
+        group = new AccessoryP2p(app, this);
+        group.start(ssid);
+    }
+
     @Override public void joined(String iface, InetAddress self, InetAddress owner) {
         if (current != this) return;
         if (self instanceof Inet4Address) {
@@ -440,7 +508,18 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         return 24;
     }
 
-    @Override public void lost(String reason) { main.post(() -> { if (current == this) stop(reason); }); }
+    @Override public void lost(String reason) {
+        main.post(() -> {
+            if (current != this) return;
+            // A DIRECT- name is not given up on the first refusal: the group is tried again as a
+            // Wi-Fi Direct client, which is how a phone that refuses the name still gets in.
+            if (!p2pStarted && p2pFallback != null && group == null) {
+                p2pFallback.run();
+                return;
+            }
+            stop(reason);
+        });
+    }
 
     @Override public void failed(String reason) { main.post(() -> { if (current == this) stop(reason); }); }
 }

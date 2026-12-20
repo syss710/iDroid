@@ -619,3 +619,29 @@ xcertplay-usb: Wi-Fi P2P create rejected code=2 reason=Wi-Fi P2P is busy
 2. **`carkitd`/`airplayd` 没有输出。** 用 `files/ikernel.args`（面板的调试入口，每行一个 ikernel 参数，不需要重编）打开 `--stderr-for carkitd,airplayd,caraccessoryd` 后重启，日志里只有 `iokit: HID service 'carplaytouch' attached by /usr/bin/backboardd`，两个守护进程一行都没有——说明它们在这条会话里没有被启动或没有走到需要它们的地方。
 
 下一步的两个方向：查 launchd 里那两个守护进程是否真的被加载（fwprep 的启用/裁剪是否在这台机器上生效，`launchdPruneVersion`），以及在客体的「设置 → 通用 → 车载 CarPlay」里看车机是否被列出——这一步只能在 guest 界面里点，需要能操作 iOS 侧的手。
+
+### 16.5 车载热点也能加入，但客体不启动 CarPlay 守护进程（2026-12-20 上午）
+
+DiPlay 切到「车载热点」后，加入这条路是通的，日志把判断依据也写清楚了：
+
+```
+08:43:20 carplay reuse? wanted=真我GT7…-x2qx current=Redmi_7CA0 onIt=false reaches=false
+08:43:32 carplay reuse? wanted=真我GT7…-x2qx current=真我GT7…-x2qx onIt=true     ← 手机加入了车机热点
+08:49:01 carplay en0 follows the car: 10.64.128.32 26 10.64.128.33               ← en0 跟着车机那张网
+```
+
+但会话仍然不起来。三处证据把问题推到最后一步：
+
+1. **客体没有发起任何连接**：内核 `net:` 日志计数 0；车机侧 `ss -tn | grep 7000` 也是 0。
+2. **客体的 Wi-Fi 状态是"已关联"**：`files/ikernel.log` 里有 16 条 `wifi: on, associated, sec=3 …`，说明面板的报告送达了（内核 `wifi::report()` 是按客体查询才写的，所以 `wifi report:` 日志少不代表没送）。
+3. **客体的 CarPlay 守护进程根本没有在跑**：`ps -A` 里没有 `carkitd` / `airplayd` / `caraccessoryd`（共 1470 个进程）。昨天 20:30、20:39 出画面时它们是活的。
+
+它们按需启动，触发者是"蓝牙侧看到一台具备 CarPlay 能力的设备"。而这台车机的 SDP 只公布 `0000111e`(HFP) 与 `4de17a00-…`(Android Auto)，CarPlay 那个 128 位 UUID 只在它自己的 EIR 里，而 Android 不把远端 EIR 交给应用（见第 14 节）。`debug.idroid.carplay_vehicle` 的注入只在**客体做蓝牙扫描、我们上报结果时**生效——这个 boot 里客体一次都没扫过（`carplay vehicle` 日志最后一条还是昨天 18:07 的 smartBox）。
+
+所以下一步不是再折腾 Wi-Fi，而是让客体"看见"这台车的 CarPlay 能力：
+
+- 低成本：让客体重扫蓝牙（打开 iOS 的「设置 → 蓝牙」即可触发扫描），看 `carplay vehicle … 真我GT7 Pro` 是否出现、`carkitd` 是否随后被拉起；
+- 中等成本：面板在会话开始时主动给客体报一条"该设备带 CarPlay UUID"的扫描结果，不等客体自己扫；
+- 彻底：走第 14 节记的那条 USB 蓝牙网卡（客体自己的 EIR/SDP 真的存在）。
+
+另外两个环境坑记一下：`adb install` 的**增量安装**在重启后会失效（包在但 Activity 找不到），重装要用 `--no-incremental`；面板重装/重启会让车机断开，而 DiPlay 不会立刻重试，需要它界面上的「连接手机」或「重新连接」，且我在 adb 里 `input tap` 有时对它无效。

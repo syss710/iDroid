@@ -1134,6 +1134,20 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
 void report(const Report& r) {
   uint32_t eff_addr = 0, eff_mask = 0;
   trap::net_en0_ipv4(&eff_addr, &eff_mask);
+  // --log missing: what the guest is told about Wi-Fi next to what en0 will answer. A session that
+  // never starts is usually these two disagreeing - the guest on a network the car is not on.
+  if (log_on(Log::kMissing)) {
+    char ssid[33] = {};
+    const uint32_t n = std::min<uint32_t>(r.ssid_len, 32);
+    memcpy(ssid, r.ssid, n);
+    const auto* ip = reinterpret_cast<const uint8_t*>(&r.ipv4_addr);
+    const auto* gw = reinterpret_cast<const uint8_t*>(&r.ipv4_gw);
+    const auto* en = reinterpret_cast<const uint8_t*>(&eff_addr);
+    ILOG(kMissing, "wifi report: powered=%u assoc=%u ssid=%s ip=%u.%u.%u.%u gw=%u.%u.%u.%u"
+         " en0=%u.%u.%u.%u", r.powered, r.associated, ssid,
+         ip[0], ip[1], ip[2], ip[3], gw[0], gw[1], gw[2], gw[3],
+         en[0], en[1], en[2], en[3]);
+  }
   bool first = false;
   bool notify_events = false;
   {

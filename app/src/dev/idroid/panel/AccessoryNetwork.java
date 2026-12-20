@@ -152,6 +152,24 @@ final class AccessoryNetwork implements AutoCloseable {
     // True when the network the head unit named is the one the phone is already on, by name. Android
     // hides the SSID from apps it does not trust with location or nearby devices; the panel holds
     // both, so this reads it straight from the association rather than guessing.
+    // The name the phone is associated with right now, as the system reports it; "" when none.
+    String currentSsid() {
+        WifiManager wifi = context.getSystemService(WifiManager.class);
+        if (wifi == null) return "";
+        String now;
+        try {
+            WifiInfo info = wifi.getConnectionInfo();
+            now = info == null ? null : info.getSSID();
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+        if (now == null) return "";
+        if (now.length() > 1 && now.startsWith("\"") && now.endsWith("\"")) {
+            now = now.substring(1, now.length() - 1);
+        }
+        return now;
+    }
+
     boolean alreadyOn(String ssid) {
         if (cm == null || ssid == null || ssid.isEmpty()) return false;
         WifiManager wifi = context.getSystemService(WifiManager.class);
