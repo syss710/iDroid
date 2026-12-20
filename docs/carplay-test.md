@@ -687,3 +687,30 @@ DiPlay 切到「车载热点」后，加入这条路是通的，日志把判断�
 ```
 
 也就是说：**车载热点这条路现在是通的**，不需要退回 Wi-Fi Direct，也不需要等客体自己扫到蓝牙设备。顺带把 16.5 的第 3 条更正掉——`carkitd` 当时一直在跑，`mDNSResponder` 也在跑（`accessory send route: /usr/sbin/mDNSResponder fd 7 -> index 24`），之前"进程不在"的结论纯粹是 `ps` 看不到客体进程名造成的。
+
+### 16.7 没有声音：已 connect 的数据报从蜂窝走了（2026-12-20 上午）
+
+画面出来了、控制连接也稳住了，但**一点声音都没有**。车机侧的数字很干脆：音频流建好了（`airplay audio stream type=101 accepted=true dataPort=40827`），随后 `Receive: audio type=101 packets=0 bytes=0`——一个包都没收到。手机侧 `ss -un` 里那个 socket 也在发，但源地址是蜂窝：
+
+```
+10.64.128.32:57836   ->   10.25.162.245:40827     ← 源是 rmnet，不是车机那张网
+```
+
+原因是内核只在一个地方钉接口：`sendto()` **且带地址**的时候（`accessory_send_route`）。而 `airplayd` 的音频/时钟 socket 是先 `connect()` 再直接 `write()`（`net_dgram_write`）、Network.framework 自己走 `sendmsg()`——这两条都没有地址可看，于是按手机自己的路由表发，会话期间那就是蜂窝。TCP 的控制连接没这个问题，只因为它在 `connect()` 时被 `accessory_route()` 交给了面板去 `bindSocket`；数据报走那条分支时被一句 `type != SOCK_STREAM` 直接放过了。
+
+修法三处，判据统一成"问这个 socket 的对端是谁"：
+
+- `connect()` 到车机地址的数据报，在 connect 时就钉到公布的接口上（原来只有 TCP 会走这条）；
+- `sendto()` 不带地址、`sendmsg()` 不带 `msg_name`、`write()` 到数据报 socket——都按 `getpeername()` 查对端，是车机就钉。
+
+修完（cp119 / 1110）车机侧：
+
+```
+airplay audio stream type=102 decrypted=900 authFailures=0
+DiPlay-AudioStats audioType=media codec=AAC_LC sampleRate=48000 rx=234 dropped=0
+                 underruns=+0 playing=true writeErrors=0 rebuffers=0
+手机:  10.25.162.223:43682 -> 10.25.162.245:42901      ← 源已经是车机那张网
+```
+
+顺带说明为什么麦克风那一路（`type=101`）本来就是 0：那是**车机 → 手机**的方向，要等通话/语音才会建流，跟"没声音"不是同一件事。
+
