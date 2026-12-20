@@ -221,6 +221,29 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       incoming.disconnect();
   };
 
+  // Report a connected accessory to the guest as the CarPlay vehicle it announced itself to be over
+  // iAP2, with the 128-bit UUID the car keeps in its own advertisement (which Android never hands
+  // over) added to what the radio could offer.
+  private void announceVehicle(BluetoothDevice peer) {
+    try {
+      final long now = SystemClock.elapsedRealtime();
+      final String mac = peer.getAddress();
+      String name = peer.getName();
+      int cod = 0x1f00;
+      BluetoothClass cls = peer.getBluetoothClass();
+      if (cls != null && cls.getDeviceClass() != 0) cod = cls.getDeviceClass();
+      ParcelUuid[] cache = peer.getUuids();
+      UUID[] ids = new UUID[(cache == null ? 0 : cache.length) + 1];
+      for (int i = 0; cache != null && i < cache.length; ++i) ids[i] = cache[i].getUuid();
+      ids[ids.length - 1] = BluetoothReports.CARPLAY_VEHICLE;
+      found.seen(mac, -50, now);
+      found.metadata(mac, cod, name, ids, now, events);
+      RadioLog.log("iDroidBLE", "carplay announce " + mac + " " + name
+          + " ids=" + Arrays.toString(ids));
+    } catch (RuntimeException ignored) {
+    }
+  }
+
   private void otherPacket(byte[] packet) {
     if (discovery == null || !discovery.receive(packet)) sdp.receive(packet);
   }
@@ -230,6 +253,11 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     incoming = new IncomingIap(adapter, main, new IncomingIap.Listener() {
       public boolean onConnected(BluetoothDevice peer) {
         RadioLog.log("iDroidBLE", "iAP2 from " + peer.getAddress() + " " + peer.getName());
+        // A device this phone is already connected to never appears in a scan, so the guest would
+        // never see the car's CarPlay ability - and it is that sighting which starts carkitd. An
+        // accessory that has just spoken iAP2 to us is announced here instead of waiting for a scan
+        // that cannot happen.
+        announceVehicle(peer);
         if (iapPeer != null || (address != null && (!up || !peer.equals(classic)))) return false;
         iapPeer = peer;
         early.reset();
