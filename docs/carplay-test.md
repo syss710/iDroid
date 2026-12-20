@@ -743,3 +743,29 @@ DiPlay-AudioStats codec=AAC_LC sampleRate=48000 rx=234 dropped=0
 - **连接态 socket 没有"目的地址"可读**。以后凡是要按目的地做路由决定的代码，连接态必须走 `getpeername()`；只在带地址的调用里判，会漏掉 `connect()` + `write()`、`sendmsg()` 这两类。
 - **别用 `type != SOCK_STREAM` 把数据报早退掉**。这条早退原来是"面板只公布一个 TCP 服务"的意思，但它把数据报的所有路由都跳过了；TCP 走 `bindSocket`，数据报只能靠 `IP_UNICAST_IF`。
 - 麦克风那一路（`type=101`）本来就是 0：那是**车机 → 手机**的方向，要通话/语音才建流，跟"没声音"不是同一件事。
+
+### 16.8 Wi-Fi Direct 下 Safari 没网：是残留配对，不是路由（2026-12-20 下午）
+
+**现象**：DiPlay 用 Wi-Fi Direct 连上手机，CarPlay 会话能建立，但 iOS 里 Safari、网易云都打不开；有时会话也起不来，车机日志停在 `tcpAccepted=0 waitingFor=WiFi_discovery_or_AirPlay_TCP`。
+
+**根因**：**两端（还加上车机 App）残留了上一轮的配对状态**，不是地址、路由或可达性问题。彻底清掉三处后重新配对一次，Wi-Fi Direct 模式下会话正常、Safari 和 App 都有网：
+- 手机：设置 → 蓝牙 → 对车机“取消配对”
+- 车机：蓝牙 → 已配对设备 → 删掉 iPhone
+- 客体：设置 → 通用 → CarPlay 车载 → 忽略这辆车
+- 车机 App：清除 DiPlay 的应用数据
+
+**怎么确认是这个问题**：看车机日志。配对干净时是 `authenticated=true wifiConfigs=2 startRequests=1 tcpAccepted=1 sessionActive=true`；配对残留时 `tcpAccepted=0 firstTcpAfterMsg=none`——车机该发的都发了，**客体就是不发起 AirPlay 的 TCP**。
+
+**走过的弯路（别再走一遍）**：
+- 客体的公网连接其实一直成功（源是蜂窝，`outcome -> 0`；`ss` 里没有一条源是组地址），所以“没网”不等于“网络不通”。
+- Safari 在内核日志里 **0 条连接**：请求被 iOS 系统层拦下，不是 DNS 或路由坏了。这条一确认，就该往“系统认为这张 Wi-Fi 有没有网”查，而不是继续调 en0。
+- `com.apple.wifi.plist` 里组网那张只有 carkitd 写的 `CARPLAY_NETWORK`，没有 `CaptiveNetwork` / `CarPlayInternetCheckState`，而热点那张有=2——但**这也可以是配对残留的表现**，不是独立故障。
+- 为了让 iOS 判定“有网”，试过并**全部证伪**：en0 改报手机自己的网、去掉 en0 默认网关（会话直接断，iOS 的默认路由跟着 en0 走）、把组地址做成 en0 附加地址、补一条组网进扫描列表、内核改写 `captive.apple.com` 检测域名（客体的可达性检查走 IPv6，绕过了；日志 0 次触发）。
+- `pm clear` 清 DiPlay 在没 root 的车机上会被拒（`SecurityException: does not have permission CLEAR_APP_USER_DATA`），清除动作要在车机界面上做。
+
+**修好后的实测**：车机 `[::ffff:192.168.49.1]:7000` ← `192.168.49.52` ESTAB；`DiPlay-VideoStats rx=20.4fps maxGap=212ms kbps=2551 decode p50=12ms recoveries=0`；`DiPlay-AudioStats dropped=0 underruns=+0 playing=true`。
+
+**避坑**：
+- **换版本后两端一起重启**：只重启手机端，车机侧还持有上一轮的组和会话状态，现象会像“新版本把功能改坏了”，实际是配对/会话残留。装完 APK 就把 DiPlay 一起 `force-stop` 再启动。
+- **先看车机的 `tcpAccepted`**：它是 0 就说明根本没到网络这一步，别去查路由表。
+- 排查顺序应当是：车机 `tcpAccepted` → 客体有没有发起连接 → 才轮到地址和路由。反过来会把几小时花在改内核上。
