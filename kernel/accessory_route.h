@@ -368,7 +368,12 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   const size_t bytes = family == AF_INET ? 4 : 16;
   const void* address = family == AF_INET ? static_cast<const void*>(&v4.sin_addr) : &v6.sin6_addr;
   const void* port = family == AF_INET ? static_cast<const void*>(&v4.sin_port) : &v6.sin6_port;
-  if (record[4] != bytes || memcmp(record + 5, address, bytes) || memcmp(record + 21, port, 2))
+  // A published port of zero means every port on that address: the head unit picks its event and
+  // data ports only after it has answered, and the guest has to reach those on the same link as
+  // the one it dialled. Everything on the accessory's own address belongs to the accessory.
+  const bool any_port = record[21] == 0 && record[22] == 0;
+  if (record[4] != bytes || memcmp(record + 5, address, bytes) ||
+      (!any_port && memcmp(record + 21, port, 2)))
   {
     // Another endpoint, but this is where a routing mistake would hide: the guest dialling
     // something the app published a different answer for.

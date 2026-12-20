@@ -48,14 +48,16 @@ final class AccessoryRoute implements Closeable {
     // table, so the interface index alone is what the kernel needs to scope this endpoint.
     static AccessoryRoute onInterface(File home, int index, InetAddress address, int port)
             throws IOException {
-        if (port < 1 || port > 65535 || index <= 0 || address == null) {
+        // Port zero is "every port on this address": the head unit only names its event and data
+        // ports after it has answered, so the link has to carry those too.
+        if (port < 0 || port > 65535 || index <= 0 || address == null) {
             throw new IOException("No interface for this endpoint");
         }
         return new AccessoryRoute(home, null, index, address, port);
     }
 
     static int checkedIndex(LinkProperties link, InetAddress address, int port) throws IOException {
-        if (port < 1 || port > 65535 || !onLink(link, address)) throw new IOException("Not on link");
+        if (port < 0 || port > 65535 || !onLink(link, address)) throw new IOException("Not on link");
         NetworkInterface iface = NetworkInterface.getByName(link.getInterfaceName());
         if (iface == null || iface.getIndex() <= 0) throw new IOException("No interface");
         return iface.getIndex();

@@ -25,6 +25,10 @@ import java.net.InetAddress;
 final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscovery.Listener,
         AccessoryP2p.Sink {
     private static final String TAG = "iDroidBLE";
+    // What is published for the car's address is published for every port on it: the one message
+    // that names the AirPlay port is not the last one - the head unit picks an event port of its
+    // own after it answers, and the guest's connection to that must leave on the same link.
+    private static final int ANY_PORT = 0;
     private static AccessoryJoin current;
 
     private final Context app;
@@ -33,8 +37,10 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private final File home;
     private final String ssid;
     private final byte security;
-    private final InetAddress endpoint;
-    private final int port;
+    // Not final: the car names whichever of its two addresses it likes in each repeat of its own
+    // message, and the published endpoint follows the newest one while the link is left alone.
+    private InetAddress endpoint;
+    private int port;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.Executor worker =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -104,6 +110,26 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         // phone is a client of that group, the later announcements are its own retries and must not
         // pull the group down: joining again from scratch each round is what loses the race.
         if (held != null && held.group != null && held.group.joined()) return;
+        // The head unit repeats its message about every half minute, and a repeat names whichever
+        // of its two addresses it feels like: its IPv4 one on its own network, or the link-local
+        // one that reaches nothing from here. A repeat is not a new request. Asking Android for the
+        // same SSID again takes the association the running session is on down - a vendor that
+        // hides the SSID of a network kept for another app makes the name unreadable, so the name
+        // the car sent cannot be compared with the one the system reports - and the car then spends
+        // the next half minute waiting out a re-association nobody asked for. Only the endpoint is
+        // refreshed; the link stays as it is.
+        if (held != null && held.lease.holding() && held.ssid.equals(ssid)) {
+            if (held.port != port || !java.util.Objects.equals(held.endpoint, endpoint)) {
+                RadioLog.log(TAG, "carplay endpoint now "
+                        + (endpoint == null ? "-" : endpoint.getHostAddress()) + " on " + ssid
+                        + ", still joined");
+                held.endpoint = endpoint;
+                held.port = port;
+                if (endpoint instanceof Inet4Address) held.remember(endpoint, port);
+                held.reclaim(endpoint, port);
+            }
+            return;
+        }
         stop(null);
         AccessoryJoin join =
                 new AccessoryJoin(context.getApplicationContext(), ssid, psk == null, endpoint, port);
@@ -392,7 +418,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         worker.execute(() -> {
             AccessoryRoute named;
             try {
-                named = AccessoryRoute.onInterface(home, index, address, want);
+                named = AccessoryRoute.onInterface(home, index, address, ANY_PORT);
             } catch (IOException | RuntimeException failed) {
                 RadioLog.log(TAG, "carplay p2p endpoint not published: " + failed.getMessage());
                 return;
@@ -429,7 +455,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         worker.execute(() -> {
             AccessoryRoute named;
             try {
-                named = new AccessoryRoute(home, held, links, address, want);
+                named = new AccessoryRoute(home, held, links, address, ANY_PORT);
             } catch (IOException | RuntimeException e) {
                 Log.i(TAG, "carplay endpoint not on link yet: " + e.getMessage());
                 return;
@@ -439,6 +465,17 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
                 else named.close();
             });
         });
+    }
+
+    // A later message from the car named another of its addresses while this network is held: the
+    // published endpoint moves to it, the link itself is left alone. Before ready() there is
+    // nothing published yet, and the newer address is simply the one that will be.
+    private void reclaim(InetAddress address, int want) {
+        if (link == null || address == null || want <= 0) return;
+        AccessoryRoute old = route;
+        route = null;
+        if (old != null) worker.execute(old::close);
+        claim(address, want);
     }
 
     // The head unit is the only AirPlay receiver on its own access point, so the first one on
@@ -452,7 +489,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         worker.execute(() -> {
             AccessoryRoute published;
             try {
-                published = new AccessoryRoute(home, held, links, address, port);
+                published = new AccessoryRoute(home, held, links, address, ANY_PORT);
             } catch (IOException | RuntimeException e) {
                 return;
             }

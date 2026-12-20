@@ -170,6 +170,13 @@ final class AccessoryNetwork implements AutoCloseable {
         return now;
     }
 
+    // True while this lease still stands - requested, and not yet given up. A car that repeats its
+    // message must not be answered with a second request for the same network: Android takes the
+    // association the first one holds down to serve it, and the session goes with it.
+    boolean holding() {
+        return current != null;
+    }
+
     boolean alreadyOn(String ssid) {
         if (cm == null || ssid == null || ssid.isEmpty()) return false;
         WifiManager wifi = context.getSystemService(WifiManager.class);
