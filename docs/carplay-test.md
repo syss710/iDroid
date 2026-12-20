@@ -634,7 +634,7 @@ DiPlay 切到「车载热点」后，加入这条路是通的，日志把判断�
 
 1. **客体没有发起任何连接**：内核 `net:` 日志计数 0；车机侧 `ss -tn | grep 7000` 也是 0。
 2. **客体的 Wi-Fi 状态是"已关联"**：`files/ikernel.log` 里有 16 条 `wifi: on, associated, sec=3 …`，说明面板的报告送达了（内核 `wifi::report()` 是按客体查询才写的，所以 `wifi report:` 日志少不代表没送）。
-3. **客体的 CarPlay 守护进程根本没有在跑**：`ps -A` 里没有 `carkitd` / `airplayd` / `caraccessoryd`（共 1470 个进程）。昨天 20:30、20:39 出画面时它们是活的。
+3. ~~**客体的 CarPlay 守护进程根本没有在跑**~~：这一条是**误判**，见 16.6。iDroid 把客体进程的 `comm` 统一写成 `libikernel.so`，`ps -A` 里根本不会出现 `carkitd` 这类名字（当时那 1470 个进程里大部分就是客体自己的进程）。判断客体守护进程在不在，要看 `files/ikernel.log` 里的 `accessory send …` 行或客体自己写的 plist（`files/root/private/var/mobile/Library/Preferences/com.apple.internal.carkitd.plist`），不要用 `ps`。
 
 它们按需启动，触发者是"蓝牙侧看到一台具备 CarPlay 能力的设备"。而这台车机的 SDP 只公布 `0000111e`(HFP) 与 `4de17a00-…`(Android Auto)，CarPlay 那个 128 位 UUID 只在它自己的 EIR 里，而 Android 不把远端 EIR 交给应用（见第 14 节）。`debug.idroid.carplay_vehicle` 的注入只在**客体做蓝牙扫描、我们上报结果时**生效——这个 boot 里客体一次都没扫过（`carplay vehicle` 日志最后一条还是昨天 18:07 的 smartBox）。
 
@@ -645,3 +645,45 @@ DiPlay 切到「车载热点」后，加入这条路是通的，日志把判断�
 - 彻底：走第 14 节记的那条 USB 蓝牙网卡（客体自己的 EIR/SDP 真的存在）。
 
 另外两个环境坑记一下：`adb install` 的**增量安装**在重启后会失效（包在但 Activity 找不到），重装要用 `--no-incremental`；面板重装/重启会让车机断开，而 DiPlay 不会立刻重试，需要它界面上的「连接手机」或「重新连接」，且我在 adb 里 `input tap` 有时对它无效。
+
+### 16.6 两个真 bug：重复的 Start Session 把网顶掉，事件端口没被钉到车机网络上（2026-12-20 上午）
+
+接 16.5。真正的卡点不是"守护进程没起来"，而是两处都在**会话已经在跑的路上了**被我们自己打断。顺着 `--log missing` 打开后的日志一路看，`airplayd` 一直在正常拨号。
+
+**bug 1：车机每半分钟重发的那条消息被当成新请求。** DiPlay 大约每 35 秒重建一次它的热点并重发 0x4301，每次还换着给 `10.25.162.245` 和 `fe80::…` 两个地址。`AccessoryJoin.start()` 原来只在 P2P 组上加"已经在组里就别再申请"的判断，热点这条路没有——于是每条消息都 `stop(null)` 再 `lease.start()` 一次。而**Android 不会给同一个 SSID 同时留两张网**：新请求一来，正在给会话用的那张就被拆了。日志里看得很清楚：
+
+```
+09:07:17 carplay en0 follows the car: 10.25.162.223 24 10.25.162.245   ← 已经进网
+09:07:52 carplay reuse? current=<unknown ssid> onIt=false …             ← 35 秒后重发
+09:07:52 carplay start: … → lease.start() 再申请一次                    ← 自己把自己顶掉
+```
+
+`onIt` 判不出来是这个 bug 的伪装：这个厂商把"别的应用建的网"的 SSID 抹成 `<unknown ssid>`，拿名字比永远不成立。改法是不比名字、只看**自己手上还握着的那张租约**（`AccessoryNetwork.holding()`）；重发的消息只更新已公布的端点（`carplay endpoint now … still joined`），链接不动。
+
+**bug 2：只有 7000 这一个端口被钉到车机网络上。** 修完 bug 1，会话推进到完整的 AirPlay 握手：
+
+```
+09:11:07 POST /pair-setup   → 200 … 402
+09:11:08 POST /pair-verify  → 200 … airplay control encryption enabled
+09:11:08 POST /auth-setup   → 200 … 711（mfi local signature）
+09:11:09 SETUP              → 200 … 85
+```
+
+然后 `airplayd` 去连车机在 SETUP 响应里给的**事件端口**（每次都不同：34255、37365…），连不上，30 秒后自己关掉控制连接（车机侧 `airplay control closing reason=peer EOF activeStreams=[]`）。原因是 `accessory-route` 只公布了一个"地址+端口"的精确端点，内核按地址**和端口**两项比对，端口对不上就当作普通流量——而那张 specifier 网没有 INTERNET 能力，普通流量的默认网是蜂窝，于是这条连接发去了运营商网络，永远不回：
+
+```
+09:11:09 accessory route: family 2 port 34255, published port 7000   ← 没被钉住
+```
+
+改法：公布的端点改成"**该地址上的任意端口**"（`AccessoryRoute` 里端口 0 为通配，内核 `accessory_route()` 见到 0 就不比端口）。车机自己的地址上不会有别的东西，这个语义比"一个精确端口"更贴近事实。
+
+**修完的结果**（cp118 / 1109，DiPlay 车载热点模式）：
+
+```
+09:16:45 carplay en0 follows the car: 10.25.162.223 24 10.25.162.245
+车机:    tcpAccepted=1 … firstTcpAfterStartMs=5016
+         DiPlay-VideoStats rx=27.4fps shown=27.4fps kbps=3109 maxGap=527ms
+                          decode p50=6ms p90=10ms recoveries=0 late=0
+```
+
+也就是说：**车载热点这条路现在是通的**，不需要退回 Wi-Fi Direct，也不需要等客体自己扫到蓝牙设备。顺带把 16.5 的第 3 条更正掉——`carkitd` 当时一直在跑，`mDNSResponder` 也在跑（`accessory send route: /usr/sbin/mDNSResponder fd 7 -> index 24`），之前"进程不在"的结论纯粹是 `ps` 看不到客体进程名造成的。
