@@ -1200,6 +1200,17 @@ void report(const Report& r) {
         if (eff_addr) push_inet_event_locked(kKevInetNewAddr, eff_addr, eff_mask);
         notify_events = true;
       }
+      // The guest's configd starts mDNSResponder when an interface goes away and comes back, not
+      // when one merely changes address - and a car that has just named this network needs that
+      // discovery running, or it never hears the accessory's AirPlay service. The transition is
+      // spelled out here instead of being left to a subsystem that only sees reports.
+      if (now_assoc && link_changed) {
+        push_dl_event_locked(kKevDlLinkOff);
+        if (eff_addr) push_inet_event_locked(kKevInetAddrDeleted, eff_addr, eff_mask);
+        push_dl_event_locked(kKevDlLinkOn);
+        if (eff_addr) push_inet_event_locked(kKevInetNewAddr, eff_addr, eff_mask);
+        notify_events = true;
+      }
     }
   }
   shm::futex_wake_all(&g_shared->generation);
