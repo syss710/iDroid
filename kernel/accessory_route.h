@@ -412,9 +412,18 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   }
   if (!port_ok || !(named || on_link)) {
     // Another endpoint, but this is where a routing mistake would hide: the guest dialling
-    // something the app published a different answer for.
-    ILOG(kMissing, "accessory route: family %d port %u, published port %u", family,
-         ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port),
+    // something the app published a different answer for. The address itself is worth printing -
+    // a record naming one of the head unit's two addresses and a guest dialling the other looks
+    // exactly like a routing bug from the port alone, and telling them apart is what took longest.
+    char where[64] = "?";
+    if (family == AF_INET) {
+      const auto* b = reinterpret_cast<const uint8_t*>(&v4.sin_addr);
+      snprintf(where, sizeof where, "%u.%u.%u.%u:%u", b[0], b[1], b[2], b[3],
+               ntohs(v4.sin_port));
+    } else {
+      snprintf(where, sizeof where, "[ipv6]:%u", ntohs(v6.sin6_port));
+    }
+    ILOG(kMissing, "accessory route: %s family %d, published port %u", where, family,
          static_cast<unsigned>(record[21] << 8 | record[22]));
     return true;  // another endpoint: not the one the user confirmed
   }
