@@ -2294,6 +2294,11 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
     size_t size = 0;
     for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
+    // Network.framework's datagrams carry their destination here, and a connected one carries it
+    // in the socket: both are the session's audio or timing when they name the head unit, and
+    // both have to leave on its link.
+    if (h.name) accessory_send_route(fd, peer.storage, static_cast<long>(size));
+    else accessory_send_route_peer(fd, static_cast<long>(size));
     long r;
     {
       threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
@@ -4007,6 +4012,11 @@ Sys net_dgram_write(int fd, iovec* iov, int count) {
   msg.msg_iov = iov;
   msg.msg_iovlen = count;
   constexpr int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+  size_t size = 0;
+  for (int i = 0; i < count; ++i) size += iov[i].iov_len;
+  // A connected datagram socket names its peer itself: the session's audio and timing leave on
+  // the head unit's link, or on the phone's network where the head unit never sees them.
+  accessory_send_route_peer(fd, static_cast<long>(size));
   long r = sendmsg(fd, &msg, flags);
   if (r < 0 && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, flags);
   return sent(true, r);
@@ -4544,8 +4554,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
-      // A datagram to the accessory leaves through the accessory's network while one is in use.
+      // A datagram to the accessory leaves through the accessory's network while one is in use;
+      // a connected one names its peer itself, and it is the session's audio just the same.
       if (!e && a[4]) accessory_send_route(fd, addr.storage, a[2]);
+      else if (!e) accessory_send_route_peer(fd, a[2]);
       if (!e && !a[4] && a[2] && vm::range_in_guest(a[1], a[2]))
         accessory_note_send(fd, gp<const void>(a[1]), a[2]);
       auto send = [&] {

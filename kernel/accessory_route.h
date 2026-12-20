@@ -333,6 +333,16 @@ inline bool accessory_send_route(int fd, const sockaddr_storage& destination, lo
   return true;
 }
 
+// A connected socket names its peer itself, so whether that peer is the accessory's is asked the
+// same way as for a datagram that carries its destination: the session's audio and timing sockets
+// are connected ones, and a send with no address is the only place left to scope them.
+inline void accessory_send_route_peer(int fd, long bytes = 0) {
+  sockaddr_storage peer{};
+  socklen_t peer_len = sizeof peer;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0) return;
+  accessory_send_route(fd, peer, bytes);
+}
+
 // Returns false when this is the accessory's endpoint and the socket could not be scoped to
 // its network: the caller fails the connect with ENETUNREACH. True lets it proceed.
 inline bool accessory_route(int fd, sockaddr_storage& destination) {
@@ -343,10 +353,17 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   // iOS connects non-blocking and asks for the outcome by calling connect() again on the same
   // socket. That second call must reach the host and answer EISCONN like any other socket:
   // handing it to the app again would fail - an already connected socket cannot be scoped - and
-  // the client would read that failure as the connection having failed and close it.
+  // the client would read that failure as the connection having failed and close it. A datagram
+  // socket has no such second call, so it is scoped whenever its peer is the accessory's - one
+  // connected before the endpoint was published must not be left sending into the phone's
+  // network either.
+  int early_type = 0;
+  socklen_t early_len = sizeof early_type;
+  const bool stream = !getsockopt(fd, SOL_SOCKET, SO_TYPE, &early_type, &early_len) &&
+                      early_type == SOCK_STREAM;
   sockaddr_storage connected{};
   socklen_t connected_len = sizeof connected;
-  if (getpeername(fd, reinterpret_cast<sockaddr*>(&connected), &connected_len) == 0) {
+  if (stream && getpeername(fd, reinterpret_cast<sockaddr*>(&connected), &connected_len) == 0) {
     if (fd >= 0 && fd < static_cast<int>(kAccessoryFds) && g_accessory_fd[fd])
       ILOG(kMissing, "accessory route: %s fd %d already connected", ::idroid::g_exe_path, fd);
     return true;
@@ -386,7 +403,6 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   int type = 0;
   socklen_t type_len = sizeof type;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len)) return false;
-  if (type != SOCK_STREAM) return true;  // the app publishes one TCP service
 
   uint32_t index;
   memcpy(&index, record + 23, sizeof index);
@@ -394,6 +410,31 @@ inline bool accessory_route(int fd, sockaddr_storage& destination) {
   if (!index) {  // withdrawn: the session ended and nothing may reach it
     ILOG(kMissing, "accessory route: withdrawn, connect refused");
     return false;
+  }
+
+  // A datagram to the head unit's own address is the session's audio or its timing: it has no
+  // connection to hand over, and the phone's routing table would send it out on the mobile
+  // network, where the head unit never sees it. Scoping it to the published interface is the
+  // whole of what it needs.
+  if (type != SOCK_STREAM) {
+    const uint32_t datagram_index = htonl(index);
+    const int datagram_level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+    const int datagram_unicast = family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF;
+    const bool scoped = !setsockopt(fd, datagram_level, datagram_unicast, &datagram_index,
+                                    sizeof datagram_index);
+    if (scoped && fd >= 0 && fd < static_cast<int>(kAccessoryFds)) {
+      g_accessory_fd[fd] = true;
+      g_accessory_sent[fd] = 0;
+    }
+    if (scoped) {
+      g_accessory_host_index.store(index, std::memory_order_release);
+      note_accessory_activity();
+    }
+    ILOG(kMissing, "accessory route: datagram %s fd %d port %u -> index %u %s",
+         ::idroid::g_exe_path, fd,
+         ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port), index,
+         scoped ? "scoped" : "setsockopt failed");
+    return true;
   }
 
   sockaddr_un name{};
