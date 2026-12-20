@@ -106,10 +106,25 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         if (held != null && held.ssid.equals(ssid) && held.port == port &&
                 java.util.Objects.equals(held.endpoint, endpoint))
             return;  // the same start said twice: leave the session it already holds alone
-        // A car that recreates its group keeps announcing a new name every half minute. Once this
-        // phone is a client of that group, the later announcements are its own retries and must not
-        // pull the group down: joining again from scratch each round is what loses the race.
-        if (held != null && held.group != null && held.group.joined()) return;
+        // A car that recreates its group keeps announcing a new name every half minute. While a
+        // Wi-Fi Direct negotiation for a name is in flight, a repeat of that name is the car's own
+        // retry and must not pull it down: the negotiation is the only thing that can still end in
+        // a session, and starting it again from scratch is what loses the race. A different name is
+        // the opposite - the car has rebuilt, and the group this phone is in or asking for is one it
+        // has already given up on - so that one is left and the new one joined.
+        if (held != null && held.group != null && !held.group.finished()) {
+            if (held.ssid.equals(ssid)) {
+                held.group.recheck();
+                if (held.port != port || !java.util.Objects.equals(held.endpoint, endpoint)) {
+                    held.endpoint = endpoint;
+                    held.port = port;
+                }
+                return;
+            }
+            RadioLog.log(TAG, "carplay p2p the car moved to " + ssid + ", leaving " + held.ssid);
+            stop(null);
+            held = null;
+        }
         // The head unit repeats its message about every half minute, and a repeat names whichever
         // of its two addresses it feels like: its IPv4 one on its own network, or the link-local
         // one that reaches nothing from here. A repeat is not a new request. Asking Android for the
@@ -559,4 +574,17 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     }
 
     @Override public void failed(String reason) { main.post(() -> { if (current == this) stop(reason); }); }
+
+    // The group this phone was a client of is gone - the car rebuilt it, or the radio dropped it.
+    // Everything published for it points at an interface that no longer exists, so the whole join is
+    // let go rather than left answering for a link nothing can reach; the next message from the car
+    // then starts a fresh one.
+    @Override public void groupLost(String reason) {
+        main.post(() -> {
+            if (current != this) return;
+            RadioLog.log(TAG, "carplay p2p left: " + reason);
+            group = null;
+            stop(reason);
+        });
+    }
 }
