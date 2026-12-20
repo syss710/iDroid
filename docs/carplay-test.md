@@ -690,27 +690,56 @@ DiPlay 切到「车载热点」后，加入这条路是通的，日志把判断�
 
 ### 16.7 没有声音：已 connect 的数据报从蜂窝走了（2026-12-20 上午）
 
-画面出来了、控制连接也稳住了，但**一点声音都没有**。车机侧的数字很干脆：音频流建好了（`airplay audio stream type=101 accepted=true dataPort=40827`），随后 `Receive: audio type=101 packets=0 bytes=0`——一个包都没收到。手机侧 `ss -un` 里那个 socket 也在发，但源地址是蜂窝：
+#### 现象
 
-```
-10.64.128.32:57836   ->   10.25.162.245:40827     ← 源是 rmnet，不是车机那张网
-```
+画面出来了、控制连接也稳住了，但**一点声音都没有**。两边各自的证据：
 
-原因是内核只在一个地方钉接口：`sendto()` **且带地址**的时候（`accessory_send_route`）。而 `airplayd` 的音频/时钟 socket 是先 `connect()` 再直接 `write()`（`net_dgram_write`）、Network.framework 自己走 `sendmsg()`——这两条都没有地址可看，于是按手机自己的路由表发，会话期间那就是蜂窝。TCP 的控制连接没这个问题，只因为它在 `connect()` 时被 `accessory_route()` 交给了面板去 `bindSocket`；数据报走那条分支时被一句 `type != SOCK_STREAM` 直接放过了。
+| 侧 | 证据 | 说明 |
+| --- | --- | --- |
+| 车机 | `airplay audio stream type=101 accepted=true dataPort=40827` | 音频流**建好了**，端口也给了 |
+| 车机 | `Receive: audio type=101 packets=0 bytes=0` | 但一个包都没收到 |
+| 手机 | `ss -un`：`10.64.128.32:57836 -> 10.25.162.245:40827` | socket 在发，**源地址是蜂窝**（rmnet），不是车机那张网 |
 
-修法三处，判据统一成"问这个 socket 的对端是谁"：
+"流建好了 + 收到 0 包 + 手机在发"三条同时成立，就只指向一件事：包从错的网卡走了。
 
-- `connect()` 到车机地址的数据报，在 connect 时就钉到公布的接口上（原来只有 TCP 会走这条）；
-- `sendto()` 不带地址、`sendmsg()` 不带 `msg_name`、`write()` 到数据报 socket——都按 `getpeername()` 查对端，是车机就钉。
+#### 根因
+
+内核只在一处把数据报钉到车机网络：`sendto()` **且带地址**的时候（`accessory_send_route`）。而 CarPlay 的音频/时钟 socket 是**先 `connect()` 再直接写**的：
+
+- `airplayd` 对音频 socket `connect()` 之后用 `write()` / `writev()`（走 `net_dgram_write`）；
+- Network.framework 自己的数据报走 `sendmsg()`，连接态下 `msg_name` 是空的；
+- `sendto()` 在连接态下也可以不带地址。
+
+这三条都没有地址可看，于是按**手机自己的路由表**发——会话期间默认网是蜂窝，车机在它自己的 Wi-Fi 上，永远收不到。TCP 的控制连接没这个问题，只是因为它在 `connect()` 时被 `accessory_route()` 交给了面板去 `bindSocket`；数据报走那条分支时被一句 `type != SOCK_STREAM` 直接放过。
+
+一句话：**判据是"这次调用带了什么地址"，而不是"这个 socket 要发给谁"**——连接态下前者是空的。
+
+#### 修法
+
+判据统一成"问这个 socket 的对端是谁"（`accessory_send_route_peer()` → `getpeername()`）：
+
+| 路径 | 原来 | 现在 |
+| --- | --- | --- |
+| `connect()` 到车机地址的数据报 | 直接放过 | connect 时就钉到公布的接口 |
+| `sendto()` 不带地址 | 直接放过 | 查对端，是车机就钉 |
+| `sendmsg()` 不带 `msg_name` | 直接放过 | 查对端，是车机就钉 |
+| `write()` / `writev()` 到数据报 socket | 直接放过 | 同上（都在 `net_dgram_write` 里） |
+
+对端不是车机时行为完全不变——查一次 `getpeername()` 就返回，普通流量照旧走手机自己的网。
 
 修完（cp119 / 1110）车机侧：
 
 ```
 airplay audio stream type=102 decrypted=900 authFailures=0
-DiPlay-AudioStats audioType=media codec=AAC_LC sampleRate=48000 rx=234 dropped=0
+DiPlay-AudioStats codec=AAC_LC sampleRate=48000 rx=234 dropped=0
                  underruns=+0 playing=true writeErrors=0 rebuffers=0
 手机:  10.25.162.223:43682 -> 10.25.162.245:42901      ← 源已经是车机那张网
 ```
 
-顺带说明为什么麦克风那一路（`type=101`）本来就是 0：那是**车机 → 手机**的方向，要等通话/语音才会建流，跟"没声音"不是同一件事。
+#### 避坑
 
+- **"流建好了"不等于"包到了"**。`accepted=true` 只说明 SETUP 握手成功；判断有没有声音只看 `Receive: audio … packets=` 和 `DiPlay-AudioStats rx=`。
+- **查音频先看源地址**：`adb shell ss -un | grep <车机 IP>`。目的地址对、源地址是蜂窝，就是路由错了，不必再猜车机。
+- **连接态 socket 没有"目的地址"可读**。以后凡是要按目的地做路由决定的代码，连接态必须走 `getpeername()`；只在带地址的调用里判，会漏掉 `connect()` + `write()`、`sendmsg()` 这两类。
+- **别用 `type != SOCK_STREAM` 把数据报早退掉**。这条早退原来是"面板只公布一个 TCP 服务"的意思，但它把数据报的所有路由都跳过了；TCP 走 `bindSocket`，数据报只能靠 `IP_UNICAST_IF`。
+- 麦克风那一路（`type=101`）本来就是 0：那是**车机 → 手机**的方向，要通话/语音才建流，跟"没声音"不是同一件事。
