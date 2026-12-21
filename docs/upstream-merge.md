@@ -179,3 +179,30 @@ VERSION_CODE=NNN VERSION_NAME=0.10-umNNN IDROID_APP_ID=dev.idroid.panel.fork sh 
 2. `iokit.cpp` 的 `HidHold`/`notify_key` 如果上游 `notify_port` 路径在新结构下够用，可以整块放弃，省掉 9 块里的大半；反之要按 `g_hid` 重做。
 3. `wifi.cpp` 的 `push_transition_locked` 若漏掉我们的补发段，客体 configd 就不会重启 mDNSResponder，"客体不发布 `_carplay-ctrl`"这个卡点会和合并缺陷叠在一起，症状更难分离。
 4. **合并不解决 CarPlay 本身**。合完最多回到 cp193 的状态；`_carplay-ctrl` 发布（§0 改三）是独立的一件事，别指望合并顺手带出来。
+
+## 7. 执行结果（2026-12-21 18:4x）
+
+合并已落在 `cp/upstream-0.12`，提交 `04a763fe`，793 个文件、+120551/−7705。
+
+| 检查 | 结果 |
+|---|---|
+| `ikernel`（aarch64 android 目标） | **编译通过** |
+| `fwprep` Go 全量测试（经 `with-apfs.sh`） | **全绿** |
+| Java（`build-apk.sh` 的 javac） | **通过** |
+| APK | `dev.idroid.panel.fork` 1194 `0.10-cp194-um1`，33.8 MB |
+| `test-host.sh` 的 `local` 目标 | **本机跑不了**：内核是 aarch64 专用（`trap.h`/`signals.h` 的 `mcontext_t` 布局、`counter.cpp` 的 `mrs cntvct_el0`），x86_64 主机上连编译都不过，与本次合并无关 |
+
+### 合并过程中发现的既有缺陷
+
+1. **`scripts/test-host.sh` 自 avctest 段起缺 `fi`**，`sh -n` 直接报语法错——这个脚本在我们 fork 里一直没跑起来过，`accessoryroutetest`/`avctest` 从未执行。已修。
+2. 我们的 `fwprep/image.go` 依赖 `go-apfs` 的补丁版 API（`ModTime`/`UID`/`GID`/`Xattrs`），必须经 `tools/fwprep/with-apfs.sh` 构建；直接 `go test ./...` 会失败，不是代码错。
+3. 多个主机测试缺 `g_exe_path`/`logf`/`g_log_mask` 桩与 `net_accessory_group_address`、`port_key_of_name`、`kernel_send_key`、`iosurface::note_touch` 桩，是上面第 1 条把它们一起藏住了。
+
+### APK 打包的两个前置
+
+- `build/gpu/host/LICENSES.txt` 是上游新加的打包门槛；本机 `build/gpu/dist` 不存在，需 `bash scripts/build-gpu.sh lib host`（要 `~/.cargo/bin` 在 PATH，且 `RUSTUP_TOOLCHAIN` 显式指定，默认工具链没配）。
+- 该命令还会先要求 GPU 工作副本与 `gpu/patches/` 对齐：`scripts/gpu-sources.sh` 会把 `reims-vgpu`/`metal2vulkan`/`mesa` 的补丁系列重新应用一遍。合并带进来的 `reims-vgpu-c-use-jemalloc-on-Android.patch` 之前没应用，`lib_notices` 因此在找 `tikv-jemalloc-sys` 时找不到（`aarch64-linux-android` 下该依赖由补丁的 cfg 引入）。
+
+### 仍然缺的可选件
+
+`build-gamepad.sh` 与 `build/guest-installer/idroid-mac-input` 没构建，APK 里没有手柄反馈与 macOS 输入注入。iOS + CarPlay 的回归不需要它们。
