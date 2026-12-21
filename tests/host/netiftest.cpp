@@ -7,6 +7,11 @@
 #include "../../kernel/network_route.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
+namespace idroid {
+// log.h names the running image in every line it writes.
+char g_exe_path[1024] = "netiftest";
+}  // namespace idroid
+
 namespace idroid::wifi {
 bool enabled() { return false; }
 bool powered() { return false; }

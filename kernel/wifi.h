@@ -109,9 +109,6 @@ bool staged_association();
 uint32_t queue_join();
 // The Join record queued under seq (false once it has been handed out).
 bool join_record(uint32_t seq, Join* out);
-
-inline constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-
 // Allocates shared arena state; call once before the first fork.
 void init();
 

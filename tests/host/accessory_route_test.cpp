@@ -16,6 +16,11 @@
 #include <string>
 #include <thread>
 
+namespace idroid {
+// log.h names the running image in every line it writes.
+char g_exe_path[1024] = "accessoryroutetest";
+}  // namespace idroid
+
 namespace idroid::path {
 char g_root[4096];
 const char* root() { return g_root; }

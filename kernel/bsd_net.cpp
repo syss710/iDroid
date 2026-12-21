@@ -47,6 +47,7 @@
 #include "network_route.h"
 #include "path.h"
 #include "shm.h"
+#include "tcp_endpoints.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -56,6 +57,7 @@ namespace idroid::trap {
 bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
+bool local_dgram(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
 
 // NetworkLink writes Inet6Address.getHostAddress(), whose zone can be a
@@ -122,6 +124,39 @@ constexpr uint8_t kGuestReuseTracked = 1u << 2;  // reuse bits initialized for t
 constexpr int kInertBits = 65536;
 constexpr uint32_t kNstatCtlId = 2;
 std::atomic<uint64_t> g_inert_ctl[kInertBits / 64];
+// 2-bit classification per fd: 0 = unknown (live probe), 1 = non-local-dgram, 2 = AF_UNIX SOCK_DGRAM.
+constexpr uint64_t kLocalDgramUnknown = 0;
+constexpr uint64_t kLocalDgramOther = 1;
+constexpr uint64_t kLocalDgramUnix = 2;
+std::atomic<uint64_t> g_local_dgram_state[kInertBits / 32];
+
+bool local_dgram_probe(int fd) {
+  int v = 0;
+  socklen_t n = sizeof v;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0 || v != SOCK_DGRAM) return false;
+  n = sizeof v;
+  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
+}
+
+void set_local_dgram_state(int fd, uint64_t state) {
+  if (fd < 0 || fd >= kInertBits) return;
+  const unsigned shift = static_cast<unsigned>(fd & 31) * 2;
+  const uint64_t mask = 3ull << shift;
+  const uint64_t val = (state & 3ull) << shift;
+  auto& slot = g_local_dgram_state[fd >> 5];
+  uint64_t cur = slot.load(std::memory_order_relaxed);
+  while (!slot.compare_exchange_weak(cur, (cur & ~mask) | val,
+                                     std::memory_order_release,
+                                     std::memory_order_relaxed)) {}
+}
+
+void set_local_dgram(int fd, bool v) {
+  set_local_dgram_state(fd, v ? kLocalDgramUnix : kLocalDgramOther);
+}
+
+void clear_local_dgram(int fd) {
+  set_local_dgram_state(fd, kLocalDgramUnknown);
+}
 
 struct IcmpProbe {
   uint64_t order = 0;
@@ -158,6 +193,10 @@ struct SocketMeta {
   std::atomic<bool> is_icmp_v4{false};
   std::atomic<bool> is_icmp_v6{false};
   std::atomic<bool> hdrincl{false};
+  // A Darwin AF_MULTIPATH socket, carried by a dual-stack TCP socket (open_socket).
+  std::atomic<bool> multipath{false};
+  // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
+  std::atomic<int32_t> buf_size[2]{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -225,6 +264,11 @@ bool is_icmp_v4_fd(int fd) {
 bool is_icmp_v6_fd(int fd) {
   auto m = socket_meta(fd, false);
   return m && m->is_icmp_v6.load(std::memory_order_acquire);
+}
+
+bool is_multipath_fd(int fd) {
+  auto m = socket_meta(fd, false);
+  return m && m->multipath.load(std::memory_order_acquire);
 }
 
 void icmp_set_hdrincl(int fd, bool on) {
@@ -973,6 +1017,7 @@ Sys open_route_socket(int type) {
     close(fd);
     return Sys::fail(d::err(e));
   }
+  set_local_dgram(fd, true);
   meta_install_fresh(fd, false);
   g_has_routes = true;
   return Sys::ok(fd);
@@ -1450,18 +1495,25 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
 }  // namespace ntstat
 }  // namespace
 
+// Fast-path check for known socket descriptors without per-packet getsockopt();
+// unknown descriptors (e.g. fileport::copy(), post-dup, or post-fork) fall back to probing.
+bool local_dgram(int fd) {
+  if (fd < 0) return false;
+  if (fd < kInertBits) {
+    const unsigned shift = static_cast<unsigned>(fd & 31) * 2;
+    const uint64_t state = (g_local_dgram_state[fd >> 5].load(std::memory_order_acquire) >> shift) & 3ull;
+    if (state == kLocalDgramUnix) return true;
+    if (state == kLocalDgramOther) return false;
+  }
+  return local_dgram_probe(fd);
+}
+
 // Local datagram sockets. Darwin puts a datagram straight into its receiver's buffer: where
 // that is full, the send fails at once with ENOBUFS, blocking socket or not (the datagram is
 // dropped); Linux's blocks. launchd logs into the syslog socket it holds for logd before
-// logd runs: on Linux it would wait there for ever. Asked of the socket itself, as a
-// descriptor can be duplicated, passed or replaced in ways a table here would miss.
-bool local_dgram(int fd) {
-  int v = 0;
-  socklen_t n = sizeof v;
-  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0 || v != SOCK_DGRAM) return false;
-  n = sizeof v;
-  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
-}
+// logd runs: on Linux it would wait there for ever. Known sockets use the atomic 2-bit
+// classification cache above; unknown or invalidated descriptors fall back to probing the
+// socket itself so duplicated, passed, or inherited descriptors still behave identically.
 
 namespace {
 
@@ -1666,6 +1718,9 @@ int lo_convert(int fd, uint32_t port) {
     struct stat current{};
     bool same = flags >= 0 && !fstat(aliases[i], &current) &&
                 current.st_dev == old.st_dev && current.st_ino == old.st_ino;
+    // Invalidate before replacement so converted aliases (including private kevent
+    // duplicates closed outside net_fd_closed) fall back to live probing cleanly.
+    if (same) clear_local_dgram(aliases[i]);
     if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
       if (i) continue;  // an alias closed meanwhile
       int e = same ? errno : EBADF;
@@ -1820,6 +1875,31 @@ struct Address {
     *size = n;
   }
 };
+
+// An IPv4 address as the dual-stack socket of an AF_MULTIPATH one takes it, and back.
+void map_ipv4(Address& a) {
+  sockaddr_in in = reinterpret_cast<const sockaddr_in&>(a.storage);
+  sockaddr_in6 in6{};
+  in6.sin6_family = AF_INET6;
+  in6.sin6_port = in.sin_port;
+  in6.sin6_addr.s6_addr[10] = in6.sin6_addr.s6_addr[11] = 0xff;
+  memcpy(&in6.sin6_addr.s6_addr[12], &in.sin_addr, 4);
+  memcpy(&a.storage, &in6, sizeof in6);
+  a.len = sizeof in6;
+}
+
+void unmap_ipv4(Address& a) {
+  if (a.storage.ss_family != AF_INET6) return;
+  sockaddr_in6 in6 = reinterpret_cast<const sockaddr_in6&>(a.storage);
+  if (!IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr)) return;
+  sockaddr_in in{};
+  in.sin_family = AF_INET;
+  in.sin_port = in6.sin6_port;
+  memcpy(&in.sin_addr, &in6.sin6_addr.s6_addr[12], 4);
+  memset(&a.storage, 0, sizeof a.storage);
+  memcpy(&a.storage, &in, sizeof in);
+  a.len = sizeof in;
+}
 
 // A datagram socket's bind, connect or send to `dst` on a private loopback port (lo_convert):
 // makes the socket one where needed and dst its local name (an AF_UNIX address, lo_routed).
@@ -2090,6 +2170,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
       for (size_t i = 0; i < fit; ++i) {
         set_inert_ctl(fds[i], false);
+        set_local_dgram(fds[i], local_dgram_probe(fds[i]));
         meta_install_fresh(fds[i], false);
       }
       at = std::min(room, darwin_cmsg_align(clen) + at);
@@ -2192,6 +2273,21 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
 
 bool global_ipv6_unreachable(int fd, const sockaddr* sa);
 
+// Preserve ENETUNREACH on failed sends to unreachable global IPv6 destinations without
+// probing on the successful fast path.
+Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, size_t size) {
+  if (r < 0 && has_dst && !lo_routed(dst)) {
+    int saved_errno = errno;
+    if ((saved_errno == ENETUNREACH || saved_errno == EHOSTUNREACH ||
+         saved_errno == EADDRNOTAVAIL || saved_errno == EACCES) &&
+        global_ipv6_unreachable(fd, reinterpret_cast<const sockaddr*>(&dst.storage))) {
+      return Sys::fail(d::err(ENETUNREACH));
+    }
+    errno = saved_errno;
+  }
+  return lo_sent(dst, dgram, r, size);
+}
+
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
@@ -2283,9 +2379,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
     bool dgram = local_dgram(fd);
     bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
-    if (h.name && !lo_routed(peer) && global_ipv6_unreachable(fd, peer.ptr())) {
-      return Sys::fail(d::err(ENETUNREACH));
-    }
+    // Datagram sendmsg() checks the host IPv6 route synchronously; skip the per-packet
+    // global_ipv6_unreachable() probe socket so UDP/QUIC sends avoid 4 extra syscalls.
     if (h.control && h.control_len && !lo_udp) {
       if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
@@ -2305,7 +2400,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       r = sendmsg(fd, &msg, sflags);
       if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, sflags);
     }
-    return lo_sent(peer, dgram, r, size);
+    return send_result(fd, peer, h.name != 0, dgram, r, size);
   }
   if (is_icmp_v4_fd(fd)) {
     size_t total_cap = 0;
@@ -2412,6 +2507,7 @@ Sys open_socket(int domain, int type, int protocol) {
       setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &one, sizeof one);
       setsockopt(fd, IPPROTO_IP, IP_RECVERR, &one, sizeof one);
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       if (auto m = meta_install_fresh(fd, true))
         m->is_icmp_v4.store(true, std::memory_order_release);
     }
@@ -2421,6 +2517,7 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       if (auto m = meta_install_fresh(fd, true))
         m->is_icmp_v6.store(true, std::memory_order_release);
     }
@@ -2433,10 +2530,26 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       meta_install_fresh(fd, true);
     }
     if (fd >= 0 && type == SOCK_STREAM) kevent::socket_waiting(fd);
     return host(fd);
+  }
+  // AF_MULTIPATH: MPTCP, which assistantd's Siri server connection insists on (it never falls
+  // back to TCP). One TCP subflow is all the host gives: a dual-stack socket, as the
+  // destination's family is known only at connectx, which maps an IPv4 one into IPv6.
+  if (domain == 39) {
+    if (type != SOCK_STREAM) return Sys::fail(d::err(EPROTOTYPE));
+    if (protocol && protocol != IPPROTO_TCP) return Sys::fail(d::EPROTONOSUPPORT_);
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return host(fd);
+    int off = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+    set_inert_ctl(fd, false);
+    if (auto m = meta_install_fresh(fd, true)) m->multipath.store(true, std::memory_order_release);
+    kevent::socket_waiting(fd);
+    return Sys::ok(fd);
   }
   // Local sockets: their addresses are paths under the root (Address).
   if (domain == 1) {
@@ -2446,6 +2559,7 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = socket(AF_UNIX, type, 0);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, type == SOCK_DGRAM);
       meta_install_fresh(fd, false);
     }
     if (fd >= 0 && type != SOCK_DGRAM) kevent::socket_waiting(fd);
@@ -2458,6 +2572,7 @@ Sys open_socket(int domain, int type, int protocol) {
       int fd = wifi::open_kev_socket();
       if (fd >= 0) {
         set_inert_ctl(fd, false);
+        set_local_dgram(fd, true);
         meta_install_fresh(fd, false);
         return Sys::ok(fd);
       }
@@ -2465,6 +2580,7 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       meta_install_fresh(fd, false);
     }
     return host(fd);
@@ -2477,6 +2593,7 @@ Sys open_socket(int domain, int type, int protocol) {
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
+    set_local_dgram(pair[0], true);
     meta_install_fresh(pair[0], false);
     ctl_register(pair[0], keep);
     kevent::socket_waiting(pair[0]);
@@ -2528,7 +2645,9 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     return Sys::fail(d::err(ECONNABORTED));
   }
   set_inert_ctl(conn, false);
+  set_local_dgram(conn, false);
   meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
+  tcp_endpoints::connected(conn);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
@@ -2575,6 +2694,10 @@ Sys connect_socket(int fd, Address& dst) {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));
   }
+  if (!result.err || result.err == d::EINPROGRESS_) {
+    tcp_endpoints::connected(fd);
+    kevent::socket_connecting(fd);
+  } else kevent::socket_ready(fd);
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   if (result.err) {
@@ -2639,6 +2762,7 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  if (!value) tcp_endpoints::connected(fd);
   // --log missing: the answer the guest gets about a connection it started without waiting. A
   // guest that reports no internet while these keep coming back zero has a name or policy
   // problem, not a path problem; one whose attempts come back with an error has a path problem,
@@ -2697,6 +2821,33 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
     return Sys::fail(d::err(EDOM));
   if (ticks) value.l_linger = (value.l_linger + 99) / 100;
   return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+}
+
+// SO_SNDBUF and SO_RCVBUF. XNU keeps the size asked for, at most kern.ipc.maxsockbuf
+// (d::kSbMax), and reads it back; it refuses a size below 1. Linux doubles what it is given
+// (its bookkeeping) within net.core.[rw]mem_max and reads that back, so the sizes set are kept
+// in the socket's SocketMeta, which its duplicates share and its close drops. A size never set
+// here (or on a socket received from another process) reads as the host's. The setter takes
+// the SocketMeta before the host call and records into it only if the descriptor still has it
+// after: a close and a new socket on the number meanwhile never get the old socket's size.
+Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
+  const int which = opt == SO_RCVBUF;
+  int value = 0;
+  if (get) {
+    socklen_t n = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, opt, &value, &n)) return Sys::fail(d::err(errno));
+    if (auto m = socket_meta(fd, false))
+      if (int32_t asked = m->buf_size[which].load(std::memory_order_relaxed)) value = asked;
+    return option_result(a, value);
+  }
+  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+  if (value < 1) return Sys::fail(d::EINVAL_);
+  value = std::min(value, d::kSbMax);
+  auto m = socket_meta(fd, true);
+  if (setsockopt(fd, SOL_SOCKET, opt, &value, sizeof value)) return Sys::fail(d::err(errno));
+  if (m && socket_meta(fd, false) == m) m->buf_size[which].store(value, std::memory_order_relaxed);
+  return Sys::ok();
 }
 
 // Network.framework asks for both Darwin TCP_CONNECTION_INFO and TCP_INFO. They
@@ -3033,8 +3184,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoLinger: case kSoLingerSec: return socket_linger(fd, a, get, opt == kSoLinger);
       case kSoOobInline: opt = SO_OOBINLINE; break;
       case kSoReusePort: return reuse_socket_option(fd, a, get, true);
-      case kSoSndBuf: opt = SO_SNDBUF; break;
-      case kSoRcvBuf: opt = SO_RCVBUF; break;
+      case kSoSndBuf: return socket_buffer(fd, a, get, SO_SNDBUF);
+      case kSoRcvBuf: return socket_buffer(fd, a, get, SO_RCVBUF);
       case kSoSndLowat: opt = SO_SNDLOWAT; break;
       case kSoRcvLowat: opt = SO_RCVLOWAT; break;
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
@@ -3109,6 +3260,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 27: opt = IP_RECVTOS; break;
       case 9:    // Darwin IP_MULTICAST_IF -> Linux IP_MULTICAST_IF (32)
       case 66: { // Darwin IP_MULTICAST_IFINDEX -> Linux IP_MULTICAST_IF (32)
+        if (get && opt == 9) { opt = 32 /*IP_MULTICAST_IF*/; break; }
         if (get) { policy = true; break; }
         if (!a[3] || a[4] < 4) return Sys::fail(d::EINVAL_);
         if (!vm::range_in_guest(a[3], std::min<uint64_t>(a[4], 12))) return Sys::fail(d::EFAULT_);
@@ -3197,6 +3349,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras
       case 4: case 8: case 0x20: case 0x80: case 0x81: case 0x100:
       case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203:
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      // The MPTCP options (MPTCP_SERVICE_TYPE 0x213 and up, which Network.framework sets on
+      // assistantd's Siri connection): an AF_MULTIPATH socket's, whose one subflow has no use
+      // for them.
+      case 0x213: case 0x214: case 0x215: case 0x216: case 0x217: case 0x218: case 0x219: case 0x21a:
+        if (!is_multipath_fd(fd)) { known = false; break; }
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -3473,6 +3633,8 @@ std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
 int g_route_source = -1;
+bool g_retry_route_watch = false;  // optional: started without network-v4
+bool g_poll_route_reads = false;  // guarded by g_necp_lock
 
 NecpDescriptor* necp_descriptor(int fd) {
   for (auto& desc : g_necp)
@@ -3569,15 +3731,30 @@ void start_route_watch() {
   if (g_route_source >= 0) return;
   std::string home = std::string(path::root()) + "/..";
   int fd = -1;
-  if (access((home + "/network-v4").c_str(), F_OK) == 0 ||
-      access((home + "/network-dns").c_str(), F_OK) == 0) {
+  // A retry watch can exist before a usable route snapshot. Keep the existing
+  // on-read fallback for its lifetime, including later snapshot withdrawals.
+  g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
+  if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
+    // The timer and its lazy epoll descriptor take priority over a retry watch.
+    if (g_poll_route_reads) kevent::watch_network(-1);
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    // Leave one descriptor for the live UDP source probe.
+    if (fd >= 0 && g_poll_route_reads) {
+      int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (spare < 0) {
+        close(fd);
+        fd = -1;
+      } else close(spare);
+    }
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
     }
   }
-  if (kevent::watch_network(fd)) g_route_source = fd;
+  if (kevent::watch_network(fd)) {
+    g_route_source = fd;
+    g_retry_route_watch = g_poll_route_reads && fd >= 0;
+  }
   else {
     if (fd >= 0) close(fd);
     ILOG(kMissing, "necp: cannot watch network changes");
@@ -3605,6 +3782,14 @@ bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
   auto route = network_route();
+  // A later open can consume the probe's last slot. Only the optional
+  // retry watch yields; resample before applying the existing route grace.
+  if (!route.addr && g_retry_route_watch && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
+    close(g_route_source);
+    g_route_source = -1;
+    g_retry_route_watch = false;
+    route = network_route();
+  }
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
@@ -3740,7 +3925,7 @@ Sys necp_action(const uint64_t* a) {
     if (!size) return Sys::fail(d::EINVAL_);
     start_route_watch();  // subscribe before sampling
     refresh_route();
-  } else if (copy && (action == 4 || g_route_source < 0)) {
+  } else if (copy && (action == 4 || g_route_source < 0 || g_poll_route_reads)) {
     refresh_route();
   }
   shm::Hold hold(state.lock);
@@ -3994,6 +4179,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
+bool net_multipath(int fd) { return is_multipath_fd(fd); }
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
@@ -4098,6 +4285,7 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
 
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
+  clear_local_dgram(fd);
   ctl_close(fd);
   meta_close(fd);
   wifi::on_fd_closed(fd);
@@ -4119,6 +4307,7 @@ void net_fd_closed(int fd) {
 }
 
 void necp_duplicated(int from, int to, bool clofork, bool fileport) {
+  clear_local_dgram(to);
   meta_duplicate(from, to);
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -4145,6 +4334,20 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
+  if (how != NecpReset::Exec) {
+    for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
+  } else {
+    for (size_t w = 0; w < kInertBits / 32; ++w) {
+      uint64_t word = g_local_dgram_state[w].load(std::memory_order_relaxed);
+      if (!word) continue;
+      for (int lane = 0; lane < 32; ++lane) {
+        if (((word >> (lane * 2)) & 3ull) == kLocalDgramUnknown) continue;
+        int fd = static_cast<int>(w * 32 + lane);
+        int fl = fcntl(fd, F_GETFD);
+        if (fl < 0 || (fl & FD_CLOEXEC)) clear_local_dgram(fd);
+      }
+    }
+  }
   if (how == NecpReset::Exec && g_has_meta.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> hold(g_meta_lock);
     for (size_t i = 0; i < g_fd_meta.size(); ++i) {
@@ -4337,16 +4540,21 @@ Sys resolve4(const uint64_t* a) {
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
   bool used_android_dns = false;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
-    used_android_dns = true;
-    query_dnsproxyd_stream(fd, name, a[5], stage, stage_cap, &out_len);
-  }
-  close(fd);
-  // Only an unreachable resolver socket falls back: a connected dnsproxyd that
-  // answers nothing (a negative answer, or strict Private DNS refusing plain
-  // queries) is Android's answer to respect, not a cue to retry over UDP.
-  if (!used_android_dns) {
-    resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+  {
+    // DNS resolution can block for seconds on dnsproxyd or UDP nameservers;
+    // release constrained workqueue concurrency while waiting on the host.
+    threads::BlockingGuard bg;
+    if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
+      used_android_dns = true;
+      query_dnsproxyd_stream(fd, name, a[5], stage, stage_cap, &out_len);
+    }
+    close(fd);
+    // Only an unreachable resolver socket falls back: a connected dnsproxyd that
+    // answers nothing (a negative answer, or strict Private DNS refusing plain
+    // queries) is Android's answer to respect, not a cue to retry over UDP.
+    if (!used_android_dns) {
+      resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+    }
   }
   // --log missing: every name the guest asks for and what came back. A guest that reports no
   // internet while these keep answering never had a name problem; one whose names come back empty
@@ -4372,8 +4580,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int domain = a[0] == 1 ? AF_UNIX : int(a[0]);
       *out = host(socketpair(domain, a[1], a[2], pair));
       if (!out->err) {
+        bool is_udgram = domain == AF_UNIX && (a[1] & 0xf) == SOCK_DGRAM;
         set_inert_ctl(pair[0], false);
         set_inert_ctl(pair[1], false);
+        set_local_dgram(pair[0], is_udgram);
+        set_local_dgram(pair[1], is_udgram);
         meta_install_fresh(pair[0], false);
         meta_install_fresh(pair[1], false);
         memcpy(gp<void>(a[3]), pair, sizeof pair);
@@ -4397,6 +4608,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
+      if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
       if (!e && dst.storage.ss_family == AF_INET &&
@@ -4409,6 +4621,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
+        if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
         bool done = false;
         if (!e) e = lo_route(fd, src, true, &done);
         if (!e && !done && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
@@ -4512,6 +4725,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       } else {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
+        if (r >= 0 && n == B_getpeername) tcp_endpoints::connected(fd);
+        if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
       }
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
       *out = host(r);
@@ -4533,8 +4748,6 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
-        if (!e && !lo_routed(addr) && global_ipv6_unreachable(fd, addr.ptr()))
-          e = d::err(ENETUNREACH);
       }
       // Multicast DNS is how a receiver is found and how its AirPlay keys arrive. What the
       // guest asks for, and whether it asks at all, decides why a session never starts, so the
@@ -4588,7 +4801,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       // A datagram that left for the accessory is the session using its network: the panel
       // holds the network on this evidence, and a still screen sends only the sender's probing.
       if (r > 0) note_accessory_send(fd, r);
-      *out = e ? Sys::fail(e) : lo_sent(addr, dgram, r, a[2]);
+      *out = e ? Sys::fail(e) : send_result(fd, addr, a[4] != 0, dgram, r, a[2]);
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
