@@ -359,7 +359,12 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         // belongs to its Wi-Fi Direct group interface and cannot be reached from here at all (the
         // phone answers 100% loss to that address while its IPv4 one answers). What can be reached
         // is remembered from a previous message or found by discovery, so neither is rushed.
-        if (ownNetwork && endpoint instanceof Inet6Address) {
+        if ((ownNetwork && endpoint instanceof Inet6Address) ||
+            (groupNetwork() && endpoint instanceof Inet6Address
+                && ((Inet6Address) endpoint).isLinkLocalAddress())) {
+            if (groupNetwork() && !ownNetwork)
+                RadioLog.log(TAG, "carplay endpoint v6 link-local ignored at "
+                        + endpoint.getHostAddress());
             InetAddress remembered = remember(null, 0);
             if (remembered != null) {
                 RadioLog.log(TAG, "carplay endpoint v4 remembered at " + remembered.getHostAddress());
@@ -410,6 +415,19 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // the link-local one this network cannot reach.
     private void lastResort() {
         if (current != this || route != null || endpoint == null) return;
+        if (groupNetwork() && endpoint instanceof Inet6Address
+                && ((Inet6Address) endpoint).isLinkLocalAddress()) {
+            // Nothing named an IPv4 and discovery has not answered yet: the group owner's
+            // link-local is what the car named, and it cannot answer from the guest's en0.
+            InetAddress remembered = remember(null, 0);
+            if (remembered != null) {
+                RadioLog.log(TAG, "carplay endpoint v4 remembered at " + remembered.getHostAddress());
+                claim(remembered, port, true);
+                return;
+            }
+            RadioLog.log(TAG, "carplay endpoint v6 link-local, no v4 found: " + endpoint.getHostAddress());
+            return;
+        }
         RadioLog.log(TAG, "carplay endpoint v4 unknown, trying " + endpoint.getHostAddress());
         claim(endpoint, port, true);
     }
@@ -603,6 +621,11 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // modern head unit names its own, sends CarPlayStartSession itself, and needs no help.
     private void claim(InetAddress address, int want, boolean inject) {
         if (address == null || want <= 0 || route != null) return;
+        if (groupNetwork() && address instanceof Inet6Address
+                && ((Inet6Address) address).isLinkLocalAddress()) {
+            RadioLog.log(TAG, "carplay endpoint v6 link-local refused " + address.getHostAddress());
+            return;
+        }
         final Network held = network;
         final LinkProperties links = link;
         worker.execute(() -> {
@@ -640,6 +663,14 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // link is the one to reach. Anything else on that network is left alone.
     @Override public void found(String instance, InetAddress address, int port, String publicKey,
                                 String version) {
+        // Before anything is remembered of it: a link-local IPv6 of the group interface is not
+        // an address the guest's en0 can reach, and recording it here is what made the frame go
+        // out pinned to it.
+        if (groupNetwork() && address instanceof Inet6Address
+                && ((Inet6Address) address).isLinkLocalAddress()) {
+            RadioLog.log(TAG, "carplay discovery v6 link-local ignored " + address.getHostAddress());
+            return;
+        }
         discovered = address;
         if (publicKey != null) discoveredKey = publicKey;
         if (version != null) discoveredVersion = version;
@@ -830,6 +861,11 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private void injectStart(InetAddress address, int port) {
         if (!injectWanted() || startInjected || address == null || port <= 0) return;
         if (current != this) return;
+        if (groupNetwork() && address instanceof Inet6Address
+                && ((Inet6Address) address).isLinkLocalAddress()) {
+            RadioLog.log(TAG, "carplay start not injected with v6 link-local " + address.getHostAddress());
+            return;
+        }
         // A car that lists the start session in its own identification sends it itself - DiPlay
         // does, in the same second this port joined - and a second one asks for the same session
         // twice. Only the boxes that never name one need it spoken for them.

@@ -6,6 +6,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
@@ -171,6 +172,17 @@ final class AccessoryStart {
             return;
         }
         InetAddress endpoint = parse(address);
+        // A DIRECT group's own endpoint is the group owner's IPv4. The car sometimes names the
+        // group's link-local IPv6 instead, which the guest's en0 answers no route for: the frame
+        // is then pinned to an address nothing can reach and the session dies in its first
+        // phase. Only the car's own message is read here, so a Direct link is the test.
+        if (endpoint instanceof Inet6Address && ((Inet6Address) endpoint).isLinkLocalAddress()
+                && ssid.startsWith("DIRECT-")) {
+            RadioLog.log(TAG, "carplay start: link-local endpoint ignored "
+                    + endpoint.getHostAddress());
+            endpoint = null;
+        }
+        final InetAddress target = endpoint;
         // The passphrase never goes to the log: this one is the head unit's own network key.
         RadioLog.log(TAG, "carplay start: ssid=" + ssid + " security=" + security + " port=" + port
                 + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress())
@@ -179,7 +191,7 @@ final class AccessoryStart {
         final String network = ssid;
         final String key = passphrase == null || passphrase.isEmpty() ? null : passphrase;
         final int airplay = port;
-        main.post(() -> AccessoryJoin.begin(context, network, key, endpoint, airplay));
+        main.post(() -> AccessoryJoin.begin(context, network, key, target, airplay));
     }
 
     // What the car says it will send, and what it accepts. One line, because the list decides

@@ -3693,7 +3693,22 @@ bool network_v4_matches_source() {
 // the replaced inode. The kevent timer thread also samples the route in
 // case the panel is absent or has stopped publishing.
 size_t read_host_dns4_list(uint32_t out[4]) {
-  if (!dns_publisher_alive() || !network_v4_matches_source()) return 0;
+  // --log missing: which of the two gates stopped the server list, and how many servers
+  // survived it. A guest whose names do not resolve while its connections work is this list.
+  {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 60) {
+      const bool alive = dns_publisher_alive();
+      const uint32_t src = net_ipv4_source();
+      const bool matched = alive && network_v4_matches_source();
+      if (!alive || !matched) {
+        ILOG(kMissing, "dns: no servers: publisher=%s source=%u.%u.%u.%u matched=%s",
+             alive ? "up" : "down", (src >> 24) & 0xff, (src >> 16) & 0xff, (src >> 8) & 0xff,
+             src & 0xff, matched ? "yes" : "no");
+        return 0;
+      }
+    }
+  }
   size_t n = 0;
   char dns_path[path::kMax + 32];
   snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
@@ -3713,6 +3728,11 @@ size_t read_host_dns4_list(uint32_t out[4]) {
     if (!dup) out[n++] = v4.s_addr;
   }
   fclose(f);
+  {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 60)
+      ILOG(kMissing, "dns: %zu servers from the panel", n);
+  }
   return n;
 }
 

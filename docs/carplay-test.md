@@ -1080,3 +1080,38 @@ panel 侧的发送口在 `WifiLink.java:675`（88 字节小端记录：`u32 'IDW
 **结论**：注入帧的三个可疑字段（security、pk、srcvers）逐个排除后，airplayd 每次都走到同一步——建 `APBrowserCarSessionHelper`，然后在“当前 Wi-Fi 网络信息”上失败，`[Bonjour/WiFi]` 浏览器因此不发起 browse。这解释了为什么 mDNSResponder 只在重复发送既有查询。
 
 **下一步要查的是这一步背后的 API**：`APConnectivityHelper` 拿不到当前网络信息，最可能是 iDroid 没应答 guest 在这个时刻发出的那几个 Apple80211 请求（`type=387/552/563` 全部落到 `wifi.cpp:825` 的 `default` 分支返回 `EOPNOTSUPP`）。DiPlay 成功现场同样有这三个未实现请求，但那轮 airplayd 走的是直连、不需要这个信息，所以从未暴露。
+
+### 16.17 Wi-Fi Direct 时好时坏：车机报的端点有时是链路本地 v6（2026-12-21 晚，cp200）
+
+**症状**：DiPlay 的 DIRECT 组模式下，CarPlay 有时很顺就连上，有时怎么都建不起来；失败时 DiPlay 每隔 30–45 秒重建一个新组（组名一直换），客体侧报 `APCarPlay_connectionPhase = 1`、`failureReason = 1`。
+
+**证据**：同一台车机、同一次开机，`AccessoryStart.start()` 读到的端点交替出现两种：
+
+```
+19:42:06 carplay start: … endpoint=fe80::c45b:ddff:fe98:fd15  bytes=208   → 失败
+19:42:41 carplay start: … endpoint=192.168.49.1               bytes=195   → 连上
+```
+
+失败的那次，客体其实收到了正确内容（carkitd 打出 `"wirelessIPAddresses" = ("192.168.49.1")` 是成功那次），随后：
+
+```
+accessory route: [ipv6]:7000 family 10, published port 0
+net: /usr/libexec/airplayd connect [ipv6]:7000 -> 36      ← 之后没有下文
+```
+
+**原因**：DiPlay 在 iAP2 的网络凭据消息里报自己的端点，可能是组拥有者 IPv4（`192.168.49.1`），也可能是组接口的链路本地 IPv6（`fe80::…`）。我们把它原样写进 `0x4301`；而客体的 en0 是**手机自己的网络**（蜂窝），够不到 P2P 接口上的 fe80::。更糟的是 `en0_ipv6()` 把组接口的 fe80:: 也算进了 en0，iOS 因此认为同链路可达，去试 v6 —— 包从蜂窝出去被丢掉，连接悬挂而不是快速失败，于是不会有 v4 回退。
+
+**修法**（cp200）：
+
+- `AccessoryStart.start()`：DIRECT 组模式下，车机点名的链路本地 v6 直接丢弃（`carplay start: link-local endpoint ignored …`），改用发现到的 IPv4；
+- `AccessoryJoin`：`claim()`/`found()`/`injectStart()` 同样拒绝组接口的 fe80::，`lastResort` 优先用记住的 IPv4；
+- `kernel/bsd_if.cpp` 的 `en0_ipv6()`：持有 DIRECT 组时不再把组接口的链路本地交出去，让 v6 拨号立刻失败。
+
+**注意**：cp196–cp198 的守卫加在 `AccessoryJoin`（发现链路）上，而真正决定注入地址的是 `AccessoryStart.start()` 读车机消息那条路，所以那三版一次都没触发（日志里 `not injected with v6` 恒为 0）。下次改端点选择要认准这个入口。
+
+**实测**：cp200 上连续两次 DIRECT 连接均正常。
+
+### 16.18 顺带查清的两件事（2026-12-21 晚）
+
+- **客体 DNS**：DIRECT 模式下曾出现 `mDNSResponder: assigned DNS service -- (null)`、`no-dns-service`，Safari 因此无网，但 TCP 正常。已排除“源地址不匹配”（`network-v4` = `10.0.225.190/30 gw 10.0.225.189`，与 `ip route get 192.0.2.1` 一致）、服务器列表为空（`net.idroid.dns4` 交出 2 个）、桥未运行（`idroid-dns` 进程在）。同一份代码重启后该问题消失，`assigned DNS service 1` 正常，倾向是那一轮开机后桥的发布时机陈旧。`kernel/bsd_net.cpp` 已加限流日志：`dns: no servers: publisher=… source=… matched=…` / `dns: N servers from the panel`，下次复现可直接定位。
+- **接收端无法区分**：iOS 的列表在 `com.apple.carplay.plist` 的 `pairings/<UUID>`，每条含 `name`、`bluetoothAddress`、`carplayWiFiUUID`。当前只有一条（DiPlay）。待接 smartBox 后复核是“新增一条”还是“原地覆盖”，据此判断身份撞在哪一项。

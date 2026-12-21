@@ -229,6 +229,16 @@ std::vector<In6Addr> en0_ipv6() {
     In6Addr a;
     memcpy(a.addr, &reinterpret_cast<sockaddr_in6*>(i->ifa_addr)->sin6_addr, 16);
     memcpy(a.mask, &reinterpret_cast<sockaddr_in6*>(i->ifa_netmask)->sin6_addr, 16);
+    // While a Wi-Fi Direct group is held for an accessory this interface's link-local belongs to
+    // the group, not to en0, and en0 reports the phone's own network. Handing it over makes the
+    // car's own fe80:: look on-link: the guest's AirPlay dials it, the packet leaves by the
+    // phone's network and is dropped, and the session sits in its first phase. Without it a v6
+    // dial fails at once and the IPv4 endpoint the car named is the one used.
+    if ((a.addr[0] == 0xfe) && ((a.addr[1] & 0xc0) == 0x80)) {
+      NetIfInfo held_group;
+      if (!accessory_group(&held_group)) found.push_back(a);
+      continue;
+    }
     found.push_back(a);
   }
   freeifaddrs(list);
