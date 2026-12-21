@@ -1,5 +1,7 @@
 # 无线 CarPlay 的连接侧
 
+认证与凭据那一段（iAP2 识别、MFi 挑战应答、`0x4300`/`0x5703`、AirPlay 的 pair-verify 与 SAP、第二条 iAP2 链路）单独写在[无线 CarPlay 的认证流程](carplay-auth.md)。
+
 ## 这一份来自哪里
 
 与 [蓝牙控制器](bluetooth.md) 同源：上游的无线 CarPlay 分支（PR #1370，未合并）。蓝牙那一段已经进了主线，这里搬的是**手机这一侧把链路接通**的部分——车机守护进程的启用、车机自己那张 Wi‑Fi 网、以及该网络上 AirPlay 服务的发现与单端点收紧。上游同一组提交里的视频与音频桥（`guest/vt_bridge.c`、`app/hw_avc.*`、`gpu/host/carplay_*`）、`CarPlayPhone` 设置页和 WinPlay 伴侣应用都没有搬过来，见下面的「还没做的」。

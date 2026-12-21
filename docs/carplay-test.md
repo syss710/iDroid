@@ -769,3 +769,314 @@ DiPlay-AudioStats codec=AAC_LC sampleRate=48000 rx=234 dropped=0
 - **换版本后两端一起重启**：只重启手机端，车机侧还持有上一轮的组和会话状态，现象会像“新版本把功能改坏了”，实际是配对/会话残留。装完 APK 就把 DiPlay 一起 `force-stop` 再启动。
 - **先看车机的 `tcpAccepted`**：它是 0 就说明根本没到网络这一步，别去查路由表。
 - 排查顺序应当是：车机 `tcpAccepted` → 客体有没有发起连接 → 才轮到地址和路由。反过来会把几小时花在改内核上。
+
+### 16.9 注入的 `0x4301` 被客体静默丢弃：两处校验和没算（2026-12-21）
+
+旧盒子（只发 `0x5703`）要靠 panel 替它说 `0x4301`。cp166–cp169 把序号、长度、参数都对齐了，客体仍然一个字节都不回：`iAP2 in=` 一条没有，16 秒后盒子 EOF（`rx=1444 tx=263`）。
+
+**原因在帧的两处校验和，代码里一处都没写。**
+
+iAP2 链路层每一帧头尾各带一个字节，作用都是「让它覆盖的那一段字节和 ≡ 0 (mod 256)」：
+
+| 覆盖范围 | 位置 |
+| --- | --- |
+| `ff 5a` + 帧长 + `40` + 车机序列/a​ck/会话号 | 帧的第 9 字节 |
+| `4040` + 载荷长 + 消息 ID + 消息体 | 帧的最后一个字节 |
+
+拿 DiPlay 的两帧（210 / 198 字节）验证，四段和全部为 0。而 `AccessoryStartSession.frame()` 当时：
+
+- 帧长写成 `15 + body`，少了尾部那个校验和字节（应为 `16 + body`）
+- 载荷长写成 `2 + body + 3`，多算了 1（应为 `6 + body`，即 `4040`、长度本身、消息 ID、消息体）
+- 头部的校验和靠 `next()` 里 `out[4] -= 1` 从车机上一帧**搬**过来——那只在整帧字节不变时成立，而这里的长度和载荷都换掉了
+
+所以客体在链路层就判帧非法，**整帧丢弃，连 ACK 都不产生**——这正是「完全静默」的形态，而不是「收到了但不认」。
+
+**验证方法（可复用）**：按新规则用 DiPlay 的参数重建它的 P2P 帧，输出与真帧 **210 字节逐字节相同**，两个校验和都落在原位。
+
+**第四个参数不是随便生成的**：它是 `pk`，即接收端在 `_airplay._tcp` 里广播的 AirPlay 公钥（32 字节，写成 64 个十六进制字符）。以前注释写「32 字节身份，每会话都不同，含义未知」，于是随机生成——这只能让消息被读，不能把会话开起来：iOS 会把这个值带进 AirPlay 握手，接收端必须持有对应私钥。现在从发现到的 `_airplay._tcp` TXT 记录里取 `pk`（原始 32 字节或 64 位十六进制都接受），取不到才退回随机值。
+
+**教训**：`plen` 与帧长不是「差三个未知字节」的怪癖，而是一个校验和字节。凡是「车机这样写、含义不明、先照抄」的字段，抄的若是**校验和**，换掉载荷就一定失效。
+
+### 16.10 宿主连上了，客体却以为自己在别的网络上（2026-12-21）
+
+cp170 把校验和修好后，注入帧被客体 ACK 了（`iAP2 in=… 9e 59 00 67`，ack 前进到注入帧的 seq），但它仍然不拨号。原因不在 iAP2，在 **Wi-Fi 的上报**。
+
+客体内核里那一行是全貌：
+
+```
+wifi report: powered=1 assoc=1 ssid=Android Wi-Fi ip=192.168.1.102 gw=0.0.0.0 en0=10.0.225.190
+```
+
+- `ssid` 是 `"Android Wi-Fi"`——`WifiLink` 的兜底值，不是 `smartBox-71BB`
+- `ip` 是 `192.168.1.102`，上一轮那个网段的残留
+- `gw` 是 `0.0.0.0`
+- 只有 `en0` 是对的
+
+DiPlay 成功那几次是四者一致的：
+
+```
+wifi report: powered=1 assoc=1 ssid=GGXPDN-sg80jxr7385g33-GOoH ip=10.0.225.190 gw=10.0.225.189 en0=10.0.225.190
+```
+
+**所以 `carkitd` 手里是「我在 Android Wi-Fi 上，192.168.1.102」，而 `0x4301` 说「来 smartBox-71BB 的 10.0.225.189:7000」——它不会拨一个自己不认识的网络。**
+
+两个成因：
+
+1. `publish()` 只在 `AccessoryJoin.current` 还活着时才用车机的链路。会话一结束（盒子 20 秒拆链、或车机重发同名消息重建对象），`linkOf()` / `ssidOf()` 返回 null，于是回退去读 Android 的真实网络——那必然是手机自己的网（车机热点没有上行，永远不会是默认网络）。上报里于是同时出现两个网络的名字。
+2. `publishLink()` 已经为 en0 补上了网关（注释自己写着「网关是 0.0.0.0 时 CarPlay 侧永远不启动」），**这个修补没跟上 report**。en0 有 `gw 10.0.225.189`，wifid 收到的却是 `0.0.0.0`。
+
+修法（cp172）：`publishLink()` 把 SSID/地址/掩码/网关/安全类型交给 `WifiLink.rememberCar()` 记住，`release()` 时清掉；`publish()` 在会话已不在时用这份记忆，并补上网关。每次记住后立刻重发一次 report。
+
+**教训**：`en0` 和 `wifi report` 是两条独立的通路，改一条不会带动另一条。判别方法就是 `wifi report` 那一行——`ssid` / `ip` / `gw` / `en0` 四者不一致，就是上报和链路脱节。
+
+### 16.11 对照基线：DiPlay 热点能通，缺的是清单里的两个条目（2026-12-21）
+
+cp179 之后用 DiPlay（车载热点模式，宿主未做任何清理）复测，**通了**。客体的 `carkitd.plist` 里出现了一直在等的记录：
+
+```
+"iAP CarPlay Start Session Received"
+CARConnectionTimeEventStoreKey / CARPreviousSessionInfoKey / SessionUUID
+```
+
+smartBox 上这条记录从未出现过。
+
+**同一种连接模式，两个车机的差别只在 iAP2 的声明：**
+
+| | DiPlay 车载热点 | smartBox |
+| --- | --- | --- |
+| 网络形态 | 车机建 AP，手机作客户端加入 | 同形态 |
+| `0x5703` | 发 | 发 |
+| `0x1D01` 的 send 列表含 `0x4301` | **是** | **否** |
+| `0x1D01` 的 recv 列表含 `0x4300` | **是** | **否** |
+| 自己发 `0x4301` | **是**（带地址） | **从不** |
+| mDNS 带 `pk` | **是** | 无 |
+| 客体发 `0x4300` | 是 | **否** |
+
+DiPlay 的清单实测：
+
+```
+send=[aa01,aa03,5000,5002,5200,5203,ae00,ae02,4157,4159,4154,4156,4301,5703]
+recv=[aa00,aa02,aa04,aa05,ea00,ea01,5001,5201,5202,5204,ae01,4158,4155,4300,4e0d,4e0e,5702]
+```
+
+**因果链**（两个独立实现互相印证）：车机在 `0x1D01` 里声明 `0x4300` 可收、`0x4301` 会发 → 客体随即发出 `0x4300`（CarPlayAvailability）→ 车机回 `0x4301` → 客体拨 `7000`。缺少声明的车机，客体连 `0x4300` 都不会发，此时一条替它说的 `0x4301` 只会被链路层 ACK，然后在上层被丢弃。
+
+另一个必须避开的坑：**车机自己会发 `0x4301` 时不能替它再说一次**。cp178 就是如此，DiPlay 自己 12:12:27.152 发了一条，panel 在 12:12:27.153 又注入一条，同一个会话被请求两次。cp179 起，只有车机未声明 `0x4301` 才注入。
+
+现场：`snapshots/20261221T041844Z-cp179-diplay-hotspot-ok`（成功基线）、`snapshots/20261221T041406Z-cp178-diplay-hotspot`（重复注入那轮）。
+
+**待验证**：cp178 的清单改写 + cp179 的按需注入，用在 smartBox 上是否让它走完同一条链。
+
+### 16.12 smartBox 的 device 侧标准答案，iAP2 已通、卡在 AirPlay（2026-12-21 下午）
+
+用 HyperCar 0.1.0.709 在同一台手机上（`pm disable-user` 停掉 panel）直连 smartBox，**一次成功**：视频 30 fps、音频 47 包/s、`IAP2-MEDIA identified=true authenticated=true`。这给出了一份 device 侧的完整标准序列，日志存在共享目录的 `hypercar/hypercar-709-smartbox-ok.log`。
+
+盒子身份（`0x1D01` 原始体解出，与 panel 侧记录一致）：
+
+```
+name=smartBox-71BB  model=Honda Civic  manufacturer=HONDA/09
+serial=015c6a5f9c040e02  version=1.F1A6.91  bt=11.11
+send(21)=4c00 4c02 4c03 4c05 4c06 4c07 4c08 5000 5002 5003 4157 4159 4154 4156 6800 6802 6803 4e01 4e03 4e05 5703
+recv(8) =4c01 4c04 5001 4158 4155 6801 4e04 5702
+EA="AP2 Media Playback Remote"；WirelessCarPlayTransport 组件有，com.bmw.carplay=false
+```
+
+mDNS `_airplay._tcp` 的 TXT（cp184 打印）：
+
+```
+srcvers=475.8  features=0x4040280,0x61  fv=1.0.2  pi=3ba5d574-…  flags=0x4
+model=liaoyuan_carplay_2.0  deviceid=<盒子 MAC>
+```
+
+`features` 合成 `0x404028000000061`，**bit 38（legacy pairing）= 0**；`flags=0x4` 只有 PIN 位。模块是燎原 CarPlay 2.0。注意这一份**没有 `pk`**，但 HyperCar 同样在 `no pk` 下连上了 7000，所以缺 pk 不是障碍。
+
+device 侧蓝牙段（HyperCar，3.95 秒）：
+
+| 步 | 动作 |
+| --- | --- |
+| 1 | RFCOMM 建链 → 链路协商 `0x80`/`0xC0`/`0x40`，`peerMaxControl=118` |
+| 2 | `0x1D00`(6B 空体) → 收 `0x1D01`(371) → `0x1D02` |
+| 3 | MFi `0xAA00` → `0xAA01`(611B 证书) → `0xAA02`(32B 挑战) → `0xAA03`(64B 签名) → `0xAA05` |
+| 4 | `0xAA05` 同一毫秒连发 `0x4E0C/4E0D/4E0A/4E09/4E0B` |
+| 5 | 判 LEGACY → `0x5702` → 收 `0x5703`（channel=36 security=2） |
+| 6 | 发 `0x4300`（日志原话：清单未声明可收也照发） |
+| 7 | `0x4301` 不来 → 跳过等待，靠 mDNS 找端点 |
+| 8 | 3.95s 后盒子主动断 RFCOMM，切 Wi-Fi |
+| 9 | 注册 ctrl 43621 → 盒子连过来发 RTSP 邀请 → 连 7000 → RECORD/SETUP → 出画面 |
+
+**panel 侧实测（cp184）**：iAP2 这一段已经完整，逐帧对齐第 1–6 步——`0x1D00` → `0x1D01`(381) → `0xAA00/AA01/AA03` → `0x5702/0x5703`，与 DiPlay 成功基线同为 `rx=1444 tx=272` 收尾。客体侧 `_airplay`/`raop` 查询 **0 次**、无 `airplayd` 进程，所以断在第 9 步之前。
+
+本轮修掉的四处：
+
+- **cp181**：客体发起配对时 `notifyBond()` 失败就 `return`，`Authentication_Complete` 一条不发，carkitd 每 4 秒 `starting pairing` 死循环。改为复用已推过的 `bondPacket` 兜底应答。
+- **cp182**：`AccessoryStartSession.declare()` 只放行“`ff 5a` 开头且完整”的帧，把客体建立链路用的 marker `ff550200ee10` 整包吞掉（`rx=342 tx=0` 就是它）。改为只缓冲“半帧”，其余原样直通。**这一条让 `first tx=6` 首次出现。**
+- **cp183**：`carplay report` 的 `assoc=1` 是记忆值，盒子关掉照样报。改为按真实接口判定，并在日志里加 `live=wlan0:192.168.1.102` / `live=none`。
+- **cp184**：打印盒子 `_airplay._tcp` 的完整 TXT（`pk` 只打长度），用于判断 legacy 与 pk。
+
+**两个必须记住的坑**：
+
+1. `carplay declare` 计数为 **0** —— cp177/178/180 的“改写 `0x1D01`”从未执行过。它挂在客体→车机方向，而 `0x1D01` 是车机→客体。也就是说客体一直收到的是盒子**原始清单**，改写这一路至今是死代码。
+2. panel 在新链接刚建立时就注入 `0x4301`（`AccessoryJoin.injectStart`），此时客体还没识别完。第二轮现场：`out 0x4301` 之后客体发 `0x1d00`，**再没有 `0x1d01` 回应**，每 5 秒重发直到盒子放弃。`startInjected` 每轮只注入一次，接不上。
+
+**待验证**（按成本排序）：
+
+1. panel 用 `NsdManager.getAttributes()` 读 TXT 会在长记录上截断，盒子已登 7 个字段，`pk` 很可能是被截掉的而不是不存在——若真如此，同一份记录 guest 自己 mDNS 能拿到，panel 却拿不到，注入的公钥注定对不上。
+2. 关掉 `0x4301` 注入，让客体按实体 iPhone 的路径自己发现端点。
+3. 注入时机改到 `0x5703` 之后（客体已识别、已拿凭据），而不是新链路上来就发。
+
+
+### 16.13 对照三份一手材料复核：客体的端点只来自 `0x4301`（2026-12-21 傍晚）
+
+把 HyperCar 的成功日志、DiPlay 成功快照、penel 注入帧三者对齐后，§16.12 的“待验证”前两条被推翻，并定位到一处真实的解析 bug。
+
+**客体的真实行为（DiPlay 快照 `20261221T041844Z-cp179-diplay-hotspot-ok`）**
+
+```
+ikernel.log:20310 accessory route: /usr/libexec/airplayd fd 6 port 7000 -> index 24 scoped
+ikernel.log:20311 net: /usr/libexec/airplayd connect 10.25.162.245:7000 -> 36
+ikernel.log:20660 accessory send: POST /pair-setup RTSP/1.0 …
+```
+
+全快照 `_airplay` 查询 **0 次**、`raop` **0 次**、`_carplay-ctrl` **0 次**、`43621` **0 次**。**客体的 AirPlay 发送端只认 `0x4301` 里的地址，airplayd 直连 7000，不做任何 mDNS 发现。** 所以 §16.12 待验证第 2 条（关掉注入让客体自己发现）是错的，会直接让会话回到零。
+
+**`0x4301` 的 body 结构（DiPlay 真实帧，198 字节，frame=9+188+1）**
+
+| 参数 | 内容 |
+|---|---|
+| 1 wireless (71) | 0:ssid+NUL 1:passphrase+NUL 2:channel(1B) 3:ip+NUL 4:security(1B) |
+| 2 port (8) | 4 字节，7000 |
+| 3 carMac (22) | 车机蓝牙地址文本+NUL |
+| 4 pk (69) | 64 个 hex 字符 = 32 字节公钥 |
+| 5 version (12) | `950.7.1` |
+
+`AccessoryStartSession.frame()` 与 `body()` 逐项一致；`frame[8]` 确实是头部校验和（DiPlay 的 `0x1f` = `ff+5a+00+c6+40+72+06+0a` 的补数），cp185 的注入帧 `ff5a00be 40b3c7012e 4040 00b4 4301 …` 结构、长度、校验和全部正确。
+
+**HyperCar 走的是另一条路（`hypercar-709-smartbox-ok.log`）**
+
+```
+203 CTRL: 已监听 :43621，提交广播 _carplay-ctrl._tcp name=iPhone 14 srcvers=770.8.1
+236 CTRL-TCP: accept peer=/192.168.1.101:41150        ← 盒子主动连进来
+250 MDNS: 端点来自 ctrl 邀请（192.168.1.101）——跳过 mDNS 查询
+290 PAIR: source=saved_pin info_pk=unavailable … 走 verify 快路径
+292 pair-verify → 200 / receiver signature verified / M4 accepted
+```
+
+HyperCar 是**自己广播 `_carplay-ctrl._tcp` 等邀请**，pair-verify 用的是 **iAP2 阶段已建立的身份**，`info_pk=unavailable` 照样通过。**所以 panel 不存在“缺私钥做不了 pair-verify”这回事**；客体在 DiPlay 现场也是自己做 `pair-setup`。§16.12 关于“panel 必须代理 AirPlay 握手”的推论作废。
+
+**真正的断点**
+
+`smb-cp185-deferred/radio.log:12100-12144`：
+
+```
+16:12:13.547 carplay identification … declaresStartSession=false
+16:12:14.142 iAP2 out=ff5a00be40b3c7012e404000b44301003f…   （190B 注入帧）
+16:12:14.143 iAP2 inject 190B ready=true credits=10 left=0 queued=0
+16:12:14.144 iAP2 in=ff5a000940c8b300e3                      （链路 ACK，之后静默）
+```
+
+同一快照 `ikernel.log` 里 **airplayd 进程活动 0 条**（10 条 `airplay` 全是 `FairPlayIOKit -> 0`），`4301` 出现 **0 次**；对照 DiPlay 快照 113 条含完整 `route→connect→pair-setup→vt: AVC`。
+
+**客体的清单说它不发 `0x4301`，于是照清单把这个消息在链路层 ACK 之后丢掉。** 这正是 cp186 补的条目（`381->385`），而 cp186 一直没实测。
+
+**cp187 修掉的解析 bug**
+
+`AccessoryStart.number()` 原先经由 `text()` 取值，而 `text()` 会剥掉 `<= 0x20` 的尾字节——**这个区间的每一个值都被吃掉**。盒子 `0x5703` 的 wireless 子项 3 写的是 `0x02`（WPA2），日志却一直打 `security=0`（Open）。改为 `locate()` 直接取字节。
+
+同时把 security 接进注入的 `0x4301`：`AccessoryStart.lastWifiSecurity` → `AccessoryJoin.injectStart()` → `AccessoryStartSession.body()`，不再硬编码 2。硬编码这次碰巧等于真值，但一条“重述网络”的消息自己发明 security，和被它描述的那个接入点就不是同一个了。
+
+### 16.14 新会话从不注入：`found()` 先清标志再问（2026-12-21 傍晚）
+
+cp187 实测：识别、清单改写（`381->385`）、`security=2` 都对了，但 **`carplay start session injected` 一行都没有**。
+
+原因是 `AccessoryJoin.found()` 的发布分支：
+
+```java
+wantInject = false;      // 先清
+onCarSpoke();            // 第一行就是 if (...) return ... || !wantInject ...
+```
+
+`onCarSpoke()` 自己就把这条帧挡掉了。cp185 那次能注入，只因为**上一轮已经把 route 发布过**，走的是 `route != null` 的 `(already published)` 分支（`if (wantInject) onCarSpoke();`）。任何**新会话**——端点第一次发现——必然走发布分支，于是：
+
+1. `0x5703` 到达，`armInject()` 置 `wantInject=true`
+2. 此时 `discovered` 还是 null（记录比网络消息晚 1-2 秒回答），`onCarSpoke()` 直接返回
+3. 记录到达，走发布分支，`wantInject` 被清掉
+4. 盒子此后不再说话（HyperCar 日志里 3.95s 就断 RFCOMM），永远等不到第二次
+
+**修复**：发布分支不再清 `wantInject`，发布完直接 `onCarSpoke()`。它用的帧头是车机自己那条 `0x5703` 的 header 步进一次，本来就是车机下一个会用的编号，不存在“编号已过期”的问题——那条顾虑只在车机中途又说过话时成立，而这些盒子说完就不再开口。
+
+### 16.15 cp188 实测：注入及时了，airplayd 起来了，卡在 guest 没有 Wi-Fi 状态（2026-12-21 傍晚）
+
+**cp188 修好了注入时机**：本轮 `carplay discovery hit 192.168.1.101:7000 no pk` 到 `carplay start session injected … ok` 只隔 **67 ms**（cp187 是等到盒子 57 秒后重发 `0x5703` 才补上）。
+
+**guest 的反应也确实变了**（`20261221T084143Z-cp188-helper`）：
+
+```
+16:40:19.812 airplayd [APBrowserCarSessionHelper] Created APCarPlayHelperSession: [Bonjour/USB] with session timeout: 40.000000
+16:40:19.812 airplayd [APBrowserCarSessionHelper] Created APCarPlayHelperSession: [Bonjour/WiFi] with session timeout: 40.000000
+16:40:19.817 airplayd [APBrowserCarSessionHelper] Created APCarPlayHelperSession: [Session/WiFi/USB] with session timeout: 40.000000
+16:40:19.819 airplayd APConnectivityHelperCopyCurrentWiFiNetworkInfo:1236: got error -72205/0xFFFEE5F3
+```
+
+**这是第一次在 smartBox 场景看到 airplayd 建 CarPlay 会话。** 但它随即在“当前 Wi-Fi 网络信息”上失败，`[Bonjour/WiFi]` 浏览器不发起 browse，`_airplay` 查询仍然是 0 次，40 秒后超时。
+
+**为什么拿不到 Wi-Fi 信息**
+
+```
+SIOCGA80211 type=387 len=37 off=0 data=00000000000000000000000000000000000000000000000000000000000000000000000000
+```
+
+`type=387` 是“当前 SSID”，返回**全零**。对照快照统计：
+
+| 快照 | `SIOCSA80211`(set) | `SIOCGA80211`(get) |
+|---|---|---|
+| 全部 DiPlay 快照（6 份） | 267–361 | ~515 |
+| 全部 smartBox 快照（cp184/185/188） | **0** | 13 |
+
+DiPlay 那条路上，guest 的 `wifid` 会自己发起加入（大量 `SIOCSA80211`），于是 `wifi.cpp` 的当前网络状态被填上，SSID 查询有值。smartBox 这条路上 **panel 自己把热点加入了**（`carplay report … assoc=true live=wlan0:192.168.1.102`），guest 从不 stage join，`wifi.cpp` 的当前网络一直是空的。
+
+**修的位置**
+
+`kernel/wifi.h` 的 `Report`：`hostlink.cpp:619 valid_wifi_report()` 只校验字段合法（`powered/associated∈{0,1}`、`ssid_len<=32`、`security<=kSecEap`），**不要求先有一次 `kCmdJoin`**，`hostlink.cpp:744` 收到就直接 `wifi::report(reading)`。也就是**未经请求的 association 报告是被接受的**。
+
+panel 侧的发送口在 `WifiLink.java:675`（88 字节小端记录：`u32 'IDWF'` + `wifi::Report`）。
+
+所以下一步：panel 自己加入车机热点后，按 `WifiLink` 的格式补发一条 `associated=1` 的报告（SSID/BSSID/security/channel 用 `0x5703` 里车机声明的值），让 guest 的 `SIOCGA80211` 能回答出真实网络。此后 `APConnectivityHelperCopyCurrentWiFiNetworkInfo` 才有值，`[Bonjour/WiFi]` 才会真正去查 `_airplay`。
+
+**§16.15 的修复方向被自己的实测推翻了**（同日晚些时候）：`wifi report` **本来就送达内核且内容正确**——
+
+```
+145959 wifi report: powered=1 assoc=1 ssid=smartBox-71BB ip=192.168.1.102 gw=0.0.0.0 en0=192.168.1.102
+146168 SIOCGA80211 type=387 val=0 len=37
+```
+
+报告行号在查询之前，`assoc=1` 且 SSID 正确。所以不需要补发 association 报告。
+
+另外两处也一并排除：
+
+1. `type=387/552/563` 三个未实现的 ioctl 命中的是 `wifi.cpp:825` 的 `default` 分支（返回 `EOPNOTSUPP`），日志里那 37 字节零只是 `dump_a80211_payload('G', req)` 原样打出的 buffer，不是内核的回答。**DiPlay 成功现场同样有这三个**（387=10/8、552=12/8、563=10/8），所以它们不是阻塞点。
+2. 因此 `APConnectivityHelperCopyCurrentWiFiNetworkInfo -72205` 也不能单独定罪——DiPlay 那轮 airplayd 根本没走这条代码路径。
+
+**尚未解释的核心差异**：DiPlay 现场 airplayd 直接 `connect 10.25.162.245:7000`，**从不创建 `APCarPlayHelperSession`**；smartBox 现场 airplayd 创建三个问候超时的 `APCarPlayHelperSession`（`[Bonjour/USB]`/`[Bonjour/WiFi]`/`[Session/WiFi/USB]`）后转去 Bonjour 找接收端，而 mDNSResponder 只在重复发送既有查询（`Sent a previous IPv4 mDNS query over multicast`），**从未对 `_airplay` 发起任何 browse**。
+
+最可疑的输入差异仍是注入帧第 4 个参数：DiPlay 是接收端自己的 32 字节公钥，penel 给的是 `identity()` 现生成的 Ed25519 点。下一步应针对这一点做对照实验。
+
+### 16.16 cp189/cp190：pk 与 srcvers 都不是杠杆，失败点固定在 Wi-Fi 信息查询（2026-12-21 傍晚）
+
+**cp189**（收端公钥持久化到 `files/carplay-pk`）：`carplay receiver key 2ef5a4dad141667c…… generated` 正常落盘，注入正常，guest 行为不变。
+
+**cp190**（`0x4301` 第 5 参数改用记录里的 `srcvers`，盒子为 `475.8`）：注入正常，guest 行为不变。
+
+两次都复现同一条链（cp190 现场，16:55:42）：
+
+```
+16:55:42.552 carplay start session injected 192.168.1.101:7000 ok
+16:55:42.620 airplayd[188:3501] [APBrowserCarSessionHelper]
+16:55:42.627 airplayd _APConnectivityHelperPopulateCurrentWiFiNetworkInfo:4013: false condition
+16:55:42.627 airplayd APConnectivityHelperCopyCurrentWiFiNetworkInfo:1236: got error -72205/0xFFFEE5F3
+```
+
+`_airplay` 查询 0 次、`connect 192.168.1.101:7000` 0 次。
+
+**结论**：注入帧的三个可疑字段（security、pk、srcvers）逐个排除后，airplayd 每次都走到同一步——建 `APBrowserCarSessionHelper`，然后在“当前 Wi-Fi 网络信息”上失败，`[Bonjour/WiFi]` 浏览器因此不发起 browse。这解释了为什么 mDNSResponder 只在重复发送既有查询。
+
+**下一步要查的是这一步背后的 API**：`APConnectivityHelper` 拿不到当前网络信息，最可能是 iDroid 没应答 guest 在这个时刻发出的那几个 Apple80211 请求（`type=387/552/563` 全部落到 `wifi.cpp:825` 的 `default` 分支返回 `EOPNOTSUPP`）。DiPlay 成功现场同样有这三个未实现请求，但那轮 airplayd 走的是直连、不需要这个信息，所以从未暴露。
