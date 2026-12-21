@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A second, tiny app beside iDroid: it holds a TCP connection out to a debug console and runs
+     what that console asks through Shizuku's shell, so the phone can be looked at without adb
+     and without the phone being reachable from outside. Nothing else lives here. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.idroid.remote"
+    android:versionCode="13"
+    android:versionName="1.2">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="37" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Android 17 (API 37) gates the local network behind its own runtime permission: an app
+         targeting 37 that only holds INTERNET has every packet to 192.168.x.x dropped, and the
+         symptom is a plain connect() timeout - indistinguishable from a firewall or a dead
+         server. Loopback and public addresses stay reachable, which is why the same app could
+         reach the console through a public relay but never on the same LAN. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+
+    <!-- Without this the manager is not even visible to look up, let alone asked for the binder. -->
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+    </queries>
+
+    <application android:label="iDroid Remote">
+
+        <!-- Shizuku's entry point: without this provider the Shizuku binder is never obtained. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="dev.idroid.remote.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
+            <meta-data
+                android:name="moe.shizuku.client.V3_SUPPORT"
+                android:value="true" />
+        </provider>
+        <meta-data
+            android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
+
+        <activity android:name=".MainActivity" android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".RemoteUserService"
+            android:exported="false" />
+
+        <service
+            android:name=".ShellService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>

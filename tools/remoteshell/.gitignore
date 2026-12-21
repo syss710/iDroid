@@ -1,0 +1,3 @@
+# The build products and the jars build.sh compiles against are not part of the tree.
+build/
+libs/
