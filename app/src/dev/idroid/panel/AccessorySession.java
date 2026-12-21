@@ -321,7 +321,8 @@ final class AccessorySession implements AccessoryNetwork.Listener, AccessoryDisc
         discovery.start(network);
     }
 
-    public void found(String instance, InetAddress address, int port) {
+    public void found(String instance, InetAddress address, int port, String publicKey,
+                      String version) {
         if (current != this) return;
         if (!AccessoryRoute.onLink(link, address)) { removed(instance); return; }
         Endpoint previous = candidates.get(instance);

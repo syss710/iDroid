@@ -41,6 +41,11 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // message, and the published endpoint follows the newest one while the link is left alone.
     private InetAddress endpoint;
     private int port;
+    // The key and channel the car named, kept for the frame this port speaks: a start session
+    // restates them, and a guest that reads an empty key next to WPA2 has a message that
+    // contradicts itself.
+    private final String psk;
+    private final int channel;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.Executor worker =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -54,6 +59,42 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // be a link-local IPv6 address that only belongs to the car's own group interface, so an IPv4
     // address for the same head unit is preferred there - see ready().
     private boolean ownNetwork;
+    // The missing start session is spoken once per join; a repeat would ask for a second dial.
+    private boolean startInjected;
+    // Set when the endpoint is published and the session is still waiting for the one message
+    // that starts it. The message is spoken on the car's own link, so it goes out right behind
+    // one of the car's own frames - see onCarSpoke().
+    // Static on purpose: a repeat of the car's own message tears this instance down and builds
+    // another, so a per-instance flag is always false by the time the endpoint is published -
+    // which is why nothing was injected at all in the round that had this as a field.
+    private static volatile boolean wantInject;
+    // Set when the car named its network and the join was left to the guest: the start session is
+    // armed once that join comes back through the Wi-Fi host link, not before.
+    private static volatile boolean armOnJoin;
+    // The panel's own directory, kept statically because the switch below is read before any
+    // session exists - the decision it makes is whether one is ever made.
+    private static volatile File homeDir;
+    // The endpoint discovery named, kept because the car's own message never names one: a box
+    // that speaks only 0x5703 leaves endpoint null for the whole session, and anything that waits
+    // on endpoint waits forever.
+    private static volatile InetAddress discovered;
+    // The receiver's AirPlay public key ("pk" of its _airplay._tcp record, 64 hex characters),
+    // kept beside the address for the same reason and used for the same message: it is the
+    // session's fourth parameter, and iOS carries it into the AirPlay handshake.
+    private static volatile String discoveredKey;
+    private static volatile String discoveredVersion;
+    // How many times the waiting start session has looked for a link to speak on.
+    private int injectTries;
+    // Whether to speak the start session this port's guest is waiting for, on the car's own link,
+    // when the car named only its network (iAP2 0x5703) and never a session.
+    //
+    // On, and this is the whole point of the class: the box in hand speaks only the old pair
+    // (0x5702/0x5703), which names an access point and no AirPlay endpoint, and the guest here
+    // never browses _airplay._tcp on its own - so without this message the session has no
+    // address to dial and the box waits it out. The frame carries one of the car's own headers,
+    // taken from the last frame read off its link, because the guest locates the message by that
+    // offset.
+    private static final boolean INJECT_START = true;
     // The Wi-Fi Direct fallback: the group is an access point at the radio level, so an ordinary
     // association is tried first and only a framework that refuses DIRECT- names ends up here.
     private Runnable p2pFallback;
@@ -75,10 +116,14 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         }
     };
 
-    private AccessoryJoin(Context context, String ssid, boolean open, InetAddress endpoint, int port) {
+    private AccessoryJoin(Context context, String ssid, boolean open, String psk, int channel,
+                          InetAddress endpoint, int port) {
         this.app = context;
         this.home = context.getFilesDir();
+        homeDir = home;
         this.ssid = ssid;
+        this.psk = psk;
+        this.channel = channel;
         this.security = open ? WifiLink.SEC_OPEN : WifiLink.SEC_WPA2_PSK;
         this.endpoint = endpoint;
         this.port = port;
@@ -101,6 +146,11 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // publishes there, which is found once the link is up.
     static void start(Context context, String ssid, String psk, InetAddress endpoint, int port,
                       boolean required) {
+        start(context, ssid, psk, 0, endpoint, port, required);
+    }
+
+    static void start(Context context, String ssid, String psk, int channel, InetAddress endpoint,
+                      int port, boolean required) {
         if (context == null || ssid == null || ssid.isEmpty()) return;
         AccessoryJoin held = current;
         if (held != null && held.ssid.equals(ssid) && held.port == port &&
@@ -146,8 +196,8 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
             return;
         }
         stop(null);
-        AccessoryJoin join =
-                new AccessoryJoin(context.getApplicationContext(), ssid, psk == null, endpoint, port);
+        AccessoryJoin join = new AccessoryJoin(context.getApplicationContext(), ssid, psk == null,
+                psk, channel, endpoint, port);
         current = join;
         // Which way this name goes, spelled out: the two paths differ in what the framework allows
         // and a name that looks like one kind is not always the other (a vendor's own group prefix).
@@ -185,10 +235,19 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         RadioLog.log(TAG, "carplay reuse? wanted=" + ssid + " current=" + join.lease.currentSsid()
                 + " onIt=" + onIt + " reaches=" + reaches
                 + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress()));
+        // Reuse publishes a network that is already there - but only the one the car named. The
+        // flag has to be set before the lease reports, and cleared again if nothing carries that
+        // name: a phone still holding the previous head unit's association answers here just as it
+        // does for the new one, and publishing that one leaves this session with an address that
+        // is not on its link.
         if (onIt || reaches) {
-            RadioLog.log(TAG, "carplay network reused: " + ssid);
             join.ownNetwork = true;
-            join.lease.reuseActive();
+            if (join.lease.reuseActive(ssid)) {
+                RadioLog.log(TAG, "carplay network reused: " + ssid);
+            } else {
+                join.ownNetwork = false;
+                join.lease.start(ssid, psk == null ? "" : psk, required);
+            }
         } else {
             // A network the head unit named is the only way to reach it, so it is joined even
             // where the phone's own Wi-Fi cannot stay up beside it.
@@ -279,6 +338,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         if (p2pFallback != null) main.removeCallbacks(p2pFallback);
         new File(home, "accessory-if").delete();
         new File(home, "accessory-group").delete();
+        WifiLink.forgetCar();
         if (group != null) {
             group.close();
             group = null;
@@ -309,17 +369,41 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
             main.postDelayed(this::lastResort, 8000);
             return;
         }
-        if (endpoint instanceof Inet4Address) remember(endpoint, port);
+        // The address a box names is not always on the network it just handed us: the dongles in
+        // the field write their own LAN address there while the hotspot they opened hands out
+        // another subnet. Publishing an address the link cannot carry is a session nothing dials,
+        // so an unreachable one falls through to the access point's own address instead.
+        final boolean reachable = endpoint != null && link != null
+                && AccessoryRoute.onLink(link, endpoint);
+        if (reachable && endpoint instanceof Inet4Address) remember(endpoint, port);
         // en0 has to describe the network the car is on, not the phone's own: the guest is told it
         // is associated with the car here, and an en0 pointing elsewhere is a car it cannot reach
         // even though the report says it is next to it. kernel/bsd_if.cpp accessory_link() reads it.
         publishLink(properties);
-        claim(endpoint, port);
         discovery.start(network);
+        if (reachable) {
+            // A car that named its address in one message and its network in another leaves the
+            // port at zero here. claim() refuses a zero port, so this used to publish nothing and
+            // inject nothing - the one path where the address was good and the session still
+            // never started. Its AirPlay service is on 7000 in every box seen so far.
+            claim(endpoint, port > 0 ? port : 7000, true);
+        } else {
+            RadioLog.log(TAG, "carplay endpoint "
+                    + (endpoint == null ? "not named" : endpoint.getHostAddress())
+                    + " is not on this link, using the access point's own address");
+            main.postDelayed(this::gateway, 1500);
+        }
         if (endpoint == null) main.postDelayed(this::gateway, 8000);
         // The guest is told about the association here, on every path that joins a network - a
         // report it never receives is a car it never dials.
         WifiLink.refresh();
+        // A join the guest asked for (files/carplay-guest-joins): the start session was waiting on
+        // this link, and the car named its network over the car link before it existed.
+        if (armOnJoin) {
+            armOnJoin = false;
+            armInject();
+            onCarSpoke();
+        }
     }
 
     // Nothing else answered: the address the car named is the only one left to try, even if it is
@@ -327,7 +411,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     private void lastResort() {
         if (current != this || route != null || endpoint == null) return;
         RadioLog.log(TAG, "carplay endpoint v4 unknown, trying " + endpoint.getHostAddress());
-        claim(endpoint, port);
+        claim(endpoint, port, true);
     }
 
     // The IPv4 endpoint this head unit named before, kept per SSID: a car's own LAN address does not
@@ -360,6 +444,10 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // The address, prefix and default gateway of the joined network, in the one line the kernel
     // reads for en0 while this session lasts.
     private void publishLink(LinkProperties links) {
+        publishLink(links, null);
+    }
+
+    private void publishLink(LinkProperties links, InetAddress carGateway) {
         if (links == null) return;
         byte[] addr = null, gw = null;
         int prefix = 24;
@@ -379,6 +467,11 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
                 break;
             }
         }
+        // A CarPlay access point usually hands out no default router: the guest then holds a link
+        // whose gateway is 0.0.0.0 and its CarPlay side never starts, while the same head unit's
+        // own hotspot (where the car is the gateway) works. The car's address is the head of this
+        // link whether it says so or not.
+        if (gw == null && carGateway instanceof Inet4Address) gw = carGateway.getAddress();
         String text = (addr[0] & 255) + "." + (addr[1] & 255) + "." + (addr[2] & 255) + "."
                 + (addr[3] & 255) + " " + prefix + " "
                 + (gw == null ? "0.0.0.0" : (gw[0] & 255) + "." + (gw[1] & 255) + "."
@@ -399,6 +492,9 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
             out.write(text);
         } catch (IOException | RuntimeException ignored) {
         }
+        // Remembered here, beside the file the kernel reads, so the guest's Wi-Fi report keeps
+        // naming this network even after the session that joined it is gone.
+        WifiLink.rememberCar(ssid, addr, prefix, gw, security);
         RadioLog.log(TAG, "carplay en0 follows the car: " + text);
     }
 
@@ -491,13 +587,21 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
         }
         if (address == null) return;
         RadioLog.log(TAG, "carplay endpoint assumed at " + address.getHostAddress() + ":7000");
-        claim(address, 7000);
+        // An endpoint found this way is only ever the old protocol's: the box named no address,
+        // and nothing has told the guest to dial this one.
+        claim(address, 7000, true);
     }
 
     // An endpoint the car named is the one its AirPlay service listens on, so it is published
     // the moment the link is up: the guest's first connect then already has a route to it.
     // A link that does not carry it yet falls through to discovery below.
     private void claim(InetAddress address, int want) {
+        claim(address, want, false);
+    }
+
+    // inject: whether this endpoint came from a message that named no address (0x5703). The
+    // modern head unit names its own, sends CarPlayStartSession itself, and needs no help.
+    private void claim(InetAddress address, int want, boolean inject) {
         if (address == null || want <= 0 || route != null) return;
         final Network held = network;
         final LinkProperties links = link;
@@ -510,8 +614,12 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
                 return;
             }
             main.post(() -> {
-                if (current == this && route == null) route = named;
-                else named.close();
+                if (current == this && route == null) {
+                    route = named;
+                    if (inject) injectStart(address, want);
+                } else {
+                    named.close();
+                }
             });
         });
     }
@@ -521,6 +629,7 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
     // nothing published yet, and the newer address is simply the one that will be.
     private void reclaim(InetAddress address, int want) {
         if (link == null || address == null || want <= 0) return;
+        publishLink(link, address);
         AccessoryRoute old = route;
         route = null;
         if (old != null) worker.execute(old::close);
@@ -529,8 +638,24 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
 
     // The head unit is the only AirPlay receiver on its own access point, so the first one on
     // link is the one to reach. Anything else on that network is left alone.
-    @Override public void found(String instance, InetAddress address, int port) {
-        if (current != this || route != null) return;
+    @Override public void found(String instance, InetAddress address, int port, String publicKey,
+                                String version) {
+        discovered = address;
+        if (publicKey != null) discoveredKey = publicKey;
+        if (version != null) discoveredVersion = version;
+        RadioLog.log(TAG, "carplay discovery hit " + instance + " " + address.getHostAddress() + ":"
+                + port + (publicKey != null ? " pk=" + publicKey.substring(0, 16) + "…" : " no pk")
+                + (route != null ? " (already published)" : ""));
+        if (current != this) return;
+        // An endpoint that is already published still needs the frame when this link has not had
+        // one: otherwise a car that repeated its message, or a link rebuilt after the car lost
+        // power, is answered with nothing at all.
+        if (route != null) {
+            // The endpoint is already published. Whether a frame is still due is the car's own
+            // network message's call (armInject), not this second sighting of the record.
+            if (wantInject) onCarSpoke();
+            return;
+        }
         if (ownNetwork && address instanceof Inet6Address) return;
         if (link == null || !AccessoryRoute.onLink(link, address)) return;
         final Network held = network;
@@ -543,10 +668,209 @@ final class AccessoryJoin implements AccessoryNetwork.Listener, AccessoryDiscove
                 return;
             }
             main.post(() -> {
-                if (current == this && route == null) route = published;
-                else published.close();
+                if (current == this && route == null) {
+                    route = published;
+                    // The box's access point often hands out no default router at all; a link whose
+                    // gateway is 0.0.0.0 is one the guest's CarPlay side never starts on.
+                    if (link != null) publishLink(link, address);
+                    // The frame is still due on this link. Clearing the flag before asking made
+                    // onCarSpoke() return on its own first line, so the session ended with the
+                    // endpoint published and nothing spoken - and it did so on every fresh join,
+                    // because the record answers a second or two behind the network message and
+                    // the boxes do not speak again after it. Injection only ever happened when an
+                    // earlier round had already published the route, which is the "(already
+                    // published)" path above. The header it uses is the car's own 0x5703 frame
+                    // with its number stepped once, so it is the next number the car would have
+                    // used, not a stale one.
+                    onCarSpoke();
+                } else {
+                    published.close();
+                }
             });
         });
+    }
+
+    // Called right after one of the car's own frames has been read off the link, which is the
+    // only moment a frame this port speaks can carry the next sequence number: the header is the
+    // one just received, and the car is not going to speak again for several seconds. Injecting
+    // on discovery instead - as this did - picks a header from whenever the car last spoke, and
+    // by then its number has moved on; the guest treats that as a repeat and says nothing.
+    // files/carplay-guest-joins: leave the association to the guest instead of making it here.
+    //
+    // wifid only records a network it joined itself, and that list of known networks is what
+    // APConnectivityHelperCopyCurrentWiFiNetworkInfo reads before an AirPlay browse may start. A
+    // join made by this port leaves the guest associated on paper with nothing in that list, and
+    // airplayd gives up with -72205 without ever asking for _airplay - which is what every round
+    // against the box showed. With the file present the join is the guest's: it stages the
+    // credentials it was handed over the car link, the Wi-Fi host link carries kCmdJoin back to
+    // this port, and this port performs the join the guest asked for.
+    static boolean guestJoins() {
+        File dir = homeDir;
+        if (dir == null) return false;
+        try {
+            return new File(dir, "carplay-guest-joins").exists();
+        } catch (RuntimeException gone) {
+            return false;
+        }
+    }
+
+    // The car named its network and the join is the guest's to make: arm the start session for
+    // the link that join will bring up.
+    static void armOnGuestJoin() {
+        armOnJoin = true;
+        RadioLog.log(TAG, "carplay waiting for the guest to join the car's network");
+    }
+
+    static void onCarSpoke() {
+        AccessoryJoin join = current;
+        if (join == null || !wantInject || join.startInjected) return;
+        final InetAddress where = discovered;
+        if (where == null) return;
+        final int want = join.port > 0 ? join.port : 7000;
+        join.main.postDelayed(() -> {
+            if (current == join) join.injectStart(where, want);
+        }, 60);
+    }
+
+    // A new link is a new session on the car's side: it identifies itself again and names its
+    // network again, so the frame this port speaks has to be spoken on this link too. Without this
+    // the "one frame per join" flag stays spent, and a car that was power-cycled - or a phone whose
+    // first attempt came too early - is never offered one. The joined network is kept: the car's
+    // own message repeats the same name, and leaving would tear down the session being served.
+    static void onNewLink() {
+        AccessoryJoin join = current;
+        if (join == null) return;
+        join.startInjected = false;
+        // Nothing is spoken on a fresh link until the car has named its network on it (0x5703,
+        // see AccessoryStart.wifi). A start session sent before the guest has finished
+        // identifying is one it reads against a half-built session, and the next round opens
+        // with the guest identifying again and the car never answering - carkitd then records
+        // CARBluetoothWirelessIAPProfileConnectionSuccess = 0 for that link.
+        wantInject = false;
+        // Look again on this link: a box that was power-cycled may answer on another address, and
+        // its record is where the public key of a receiver that has one comes from.
+        join.discovery.close();
+        if (join.network != null) join.discovery.start(join.network);
+    }
+
+    // Arm the start session for a link whose car has just named its network. Only AccessoryStart
+    // calls this, right where 0x5703 was read, so the frame can never lead the identification.
+    static void armInject() {
+        AccessoryJoin join = current;
+        if (join == null || join.startInjected) return;
+        if (!join.injectWanted() || AccessoryStart.declaresStartSession()) return;
+        wantInject = true;
+        // The car has just named its network, and its address is the head of its own access point -
+        // no record is needed to know where it listens. Waiting for the mDNS answer costs seconds,
+        // and the browser this frame is meant to satisfy opens a forty-second window that may
+        // already be running: measured on the box, the record arrived thirteen seconds after the
+        // gateway was known and the frame landed just after the window closed. Speak it now when
+        // nothing is published yet; the record still gets its own chance below.
+        if (join.route == null && discovered == null) join.gateway();
+    }
+
+    // A file in the panel's own directory turns the spoken start session off without a rebuild.
+    // The path an iPhone takes is "say nothing, find the receiver by mDNS", so the two are one
+    // flag apart: create files/carplay-no-inject and the port speaks only what the car spoke.
+    private boolean injectWanted() {
+        if (!INJECT_START) return false;
+        try {
+            return !new java.io.File(home, "carplay-no-inject").exists();
+        } catch (RuntimeException gone) {
+            return true;
+        }
+    }
+
+    // The public key this port speaks for a receiver that publishes none - the older dongles,
+    // which are legacy AirPlay and carry no "pk" in their record.
+    //
+    // It has to be the same key every time. A receiver is one device with one identity, so a
+    // value generated per join makes this port a different device on every link: the guest keeps
+    // the key it was handed, and the next round is a stranger holding a well-formed point. It is
+    // generated once and kept in the panel's own directory, so every round and every restart
+    // speaks the same 32 bytes.
+    private String receiverKey() {
+        String hex = keepHex(new File(home, "carplay-pk"));
+        final boolean generated = hex == null;
+        if (generated) {
+            hex = AccessoryStartSession.identity();
+            try (java.io.FileOutputStream out =
+                         new java.io.FileOutputStream(new File(home, "carplay-pk"))) {
+                out.write(hex.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException | RuntimeException unwritable) {
+                // Read-only directory: still speak the key, it is just not remembered.
+            }
+        }
+        RadioLog.log(TAG, "carplay receiver key " + hex.substring(0, 16) + "… "
+                + (generated ? "generated" : "kept"));
+        return hex;
+    }
+
+    // A stored 64-hex-character key, or null when the file is absent, the wrong length, or has
+    // anything in it that is not a hex digit.
+    private static String keepHex(File file) {
+        try {
+            if (!file.isFile()) return null;
+            String text = new String(java.nio.file.Files.readAllBytes(file.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8).trim();
+            if (text.length() != 64) return null;
+            for (int i = 0; i < 64; ++i) {
+                if (Character.digit(text.charAt(i), 16) < 0) return null;
+            }
+            return text;
+        } catch (IOException | RuntimeException unreadable) {
+            return null;
+        }
+    }
+
+    // The message the box never sent. The guest holds the network and the receiver is published,
+    // but an accessory that spoke only 0x5703 named no address, and iOS will not look for one by
+    // itself: it waits for 0x4301 CarPlayStartSession, which is what the modern head units send
+    // and what makes airplayd dial. Spoken on the car's own link, once per join.
+    private void injectStart(InetAddress address, int port) {
+        if (!injectWanted() || startInjected || address == null || port <= 0) return;
+        if (current != this) return;
+        // A car that lists the start session in its own identification sends it itself - DiPlay
+        // does, in the same second this port joined - and a second one asks for the same session
+        // twice. Only the boxes that never name one need it spoken for them.
+        if (AccessoryStart.declaresStartSession()) return;
+        // No passphrase: the guest already holds this network, and a wrong key would only
+        // make it try to join again.
+        // On the car's own 0x5703 frame when one has been seen: its header, its lengths and the
+        // three unknown bytes at its end are then the car's, and only the message id and the
+        // payload differ. Built from scratch only for a car whose network arrived some other way.
+        final String carMac = Radio.peerAddress();
+        final String publicKey = discoveredKey != null ? discoveredKey : receiverKey();
+        final String receiverVersion = discoveredVersion;
+        final int security = AccessoryStart.wifiSecurity();
+        byte[] frame = AccessoryStartSession.rebuild(AccessoryStart.wifiTemplate(), ssid, psk,
+                channel, address.getHostAddress(), port, carMac, publicKey, security,
+                receiverVersion);
+        if (frame == null)
+            frame = AccessoryStartSession.build(AccessoryStart.header(), ssid, psk, channel,
+                    address.getHostAddress(), port, carMac, publicKey, security, receiverVersion);
+        if (frame == null) {
+            startInjected = true;
+            return;
+        }
+        if (Radio.injectToGuest(frame)) {
+            startInjected = true;
+            wantInject = false;
+            RadioLog.log(TAG, "carplay start session injected " + address.getHostAddress() + ":" + port
+                    + " ok");
+            return;
+        }
+        // The link is not up yet. The multiplexor the guest reads iAP2 from is created when its
+        // own SDP answer to the car arrives, and the endpoint from the discovery record is
+        // published before that - by about five seconds on this phone. Giving up there loses the
+        // one message that starts the session, so the frame waits for the link instead.
+        if (++injectTries <= 20) {
+            if (injectTries == 1) RadioLog.log(TAG, "carplay start session waiting for the link");
+            main.postDelayed(() -> injectStart(address, port), 500);
+        } else {
+            RadioLog.log(TAG, "carplay start session injected " + address.getHostAddress() + ":" + port
+                    + " failed: the link never came up");
+        }
     }
 
     @Override public void removed(String instance) {

@@ -7,8 +7,8 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
-import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.Network;
 import android.net.NetworkRequest;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
@@ -197,18 +197,56 @@ final class AccessoryNetwork implements AutoCloseable {
 
     // Publish that network as the car's: nothing is joined, nothing is replaced, so a phone whose
     // only Wi-Fi is the car's LAN keeps it - and the phone's own traffic keeps using it too.
-    void reuseActive() {
+    // The name decides which network is published - not the order the framework happens to list
+    // them in, and never the default network. A phone that still holds the previous head unit's
+    // association lists that one beside the new one, and taking the first Wi-Fi with an address
+    // puts the guest on the old car's network while the new car is right here: its address is not
+    // on the link that was published, so discovery finds nothing there and no dial is ever made.
+    // The car's access point has no upstream either, so getActiveNetwork() answers with the mobile
+    // network - a link whose subnet the car is not on, which is what that fallback used to do.
+    // False means no Wi-Fi carries this name, and the caller joins it properly instead.
+    boolean reuseActive(String wanted) {
         close();
-        Network active = null;
-        LinkProperties links = null;
+        Network found = null;
+        LinkProperties foundLinks = null;
+        // Only used when the platform will not name its networks (no location permission): the
+        // old behaviour is better than refusing a network that is in fact the car's.
+        Network unnamed = null;
+        LinkProperties unnamedLinks = null;
         try {
-            active = cm.getActiveNetwork();
-            if (active != null) links = cm.getLinkProperties(active);
+            for (Network candidate : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(candidate);
+                if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+                LinkProperties candidateLinks = cm.getLinkProperties(candidate);
+                if (candidateLinks == null || candidateLinks.getInterfaceName() == null) continue;
+                boolean address = false;
+                for (android.net.LinkAddress linkAddress : candidateLinks.getLinkAddresses())
+                    if (linkAddress.getAddress() instanceof java.net.Inet4Address) address = true;
+                if (!address) continue;
+                String name = ssidOf(caps);
+                if (name == null) {
+                    if (unnamed == null) {
+                        unnamed = candidate;
+                        unnamedLinks = candidateLinks;
+                    }
+                    continue;
+                }
+                if (!name.equals(wanted)) continue;
+                found = candidate;
+                foundLinks = candidateLinks;
+                break;
+            }
         } catch (RuntimeException ignored) {
         }
-        if (active == null || links == null || links.getInterfaceName() == null) {
-            listener.lost("车机点名的网络就是当前网络，但读不到它的地址");
-            return;
+        if (found == null && unnamed != null) {
+            found = unnamed;
+            foundLinks = unnamedLinks;
+        }
+        final Network active = found;
+        final LinkProperties links = foundLinks;
+        if (active == null || links == null) {
+            RadioLog.log("iDroidBLE", "carplay reuse refused: no Wi-Fi carries " + wanted);
+            return false;
         }
         Lease lease = new Lease(active);
         lease.observed = true;
@@ -217,6 +255,19 @@ final class AccessoryNetwork implements AutoCloseable {
         lease.links = links;
         current = lease;
         listener.ready(active, links);
+        return true;
+    }
+
+    // The name a Wi-Fi network is associated with, or null when the platform will not say.
+    private static String ssidOf(NetworkCapabilities caps) {
+        if (Build.VERSION.SDK_INT < 29 || caps == null) return null;
+        android.net.TransportInfo info = caps.getTransportInfo();
+        if (!(info instanceof WifiInfo)) return null;
+        String ssid = ((WifiInfo) info).getSSID();
+        if (ssid == null || ssid.isEmpty() || "<unknown ssid>".equals(ssid)) return null;
+        if (ssid.length() > 1 && ssid.startsWith("\"") && ssid.endsWith("\""))
+            ssid = ssid.substring(1, ssid.length() - 1);
+        return ssid.isEmpty() ? null : ssid;
     }
 
     @Override public void close() {

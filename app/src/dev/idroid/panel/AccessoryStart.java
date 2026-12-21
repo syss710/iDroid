@@ -28,11 +28,53 @@ final class AccessoryStart {
     // AccessoryWiFiConfigurationInformation, the answer to the device's own 0x5702. It carries
     // the access point and its key but no AirPlay endpoint, so the endpoint is found on it.
     private static final int WIFI_INFO = 0x5703;
+    // 0x1D01 IdentificationInformation, the accessory's answer to the device's own 0x1D00. Its
+    // parameter 6 is the list of messages the accessory says it will send, and parameter 7 the
+    // ones it accepts. A head unit that never lists the start session is one that never sends it,
+    // which is why this port has to speak it - and why the list is worth reading out loud.
+    private static final int IDENTIFICATION = 0x1D01;
+    // Whether the car's own identification lists the start session. A modern head unit sends it
+    // itself and this port must not speak a second one: a repeated start session is the same
+    // session asked for twice. Only the older boxes, which never name one, need it spoken for them.
+    // Conservative default: a car that never identified itself is assumed to need no help.
+    private static volatile boolean carDeclaresStartSession = true;
+
+    static boolean declaresStartSession() {
+        return carDeclaresStartSession;
+    }
     // A message can be longer than one RFCOMM frame, so the stream is kept until it is whole.
     // One CarPlay start session is a few hundred bytes; anything past this is not one.
     private static final int KEEP = 8192;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static byte[] pending = new byte[0];
+    // The five bytes that stood in front of the 0x40 0x40 pair in the last frame read off the
+    // car's link, in the order they arrived. A frame this port builds for the guest needs one of
+    // these: the reader on that side locates the message by the same offset, so a header of the
+    // wrong size shifts everything behind it and the message is not a message at all. Taken from
+    // the car rather than invented, because the fields are the car's own accounting.
+    private static byte[] lastHeader = {0x40, 0, 0, 0, 0};
+    // The car's own 0x5703 frame, whole. A message this port builds is that frame with the
+    // message id and the payload swapped, so every field whose meaning is not certain - the
+    // lengths, the header, the tail - keeps whatever the car put there.
+    private static byte[] lastWifi;
+
+    static byte[] wifiTemplate() {
+        return lastWifi;
+    }
+
+    static byte[] header() {
+        return lastHeader;
+    }
+
+    // The security the car named for its own network, as it wrote it, or -1 before it has said.
+    // The start session this port speaks on the car's behalf has to describe the same access
+    // point, so this is read back rather than assumed: a value invented here names a network
+    // that does not exist.
+    private static volatile int lastWifiSecurity = -1;
+
+    static int wifiSecurity() {
+        return lastWifiSecurity;
+    }
 
     private AccessoryStart() {}
 
@@ -49,17 +91,45 @@ final class AccessoryStart {
             if ((stream[i] & 255) != 0x40 || (stream[i + 1] & 255) != 0x40) continue;
             int length = be16(stream, i + 2);
             int what = be16(stream, i + 4);
-            if (length < 2 || (what != START_SESSION && what != WIFI_INFO)) continue;
-            if (i + 4 + length > stream.length) {
-                // The rest of this message is still on its way: hold the stream from its start.
+            // A pair of 0x40 bytes turns up in random payload too; anything claiming an
+            // implausible length is not a frame header.
+            if (length < 2 || length > 4096) continue;
+            // Where the frame ends, which is not where the payload length says: that field runs
+            // three bytes past the payload on every frame the car sends (see
+            // AccessoryStartSession), so stepping by it lands three bytes into the next frame -
+            // and every header after the first then comes out shifted, which is why the frames
+            // this port built carried five zero bytes for a header. The frame's own length field
+            // is the one to step by, and the sync word in front of the pair is what makes it
+            // readable at all: the pair also turns up in random payload.
+            int end = i + 4 + length;
+            final boolean framed = i >= 9 && (stream[i - 9] & 255) == 0xff
+                    && (stream[i - 8] & 255) == 0x5a;
+            if (framed) {
+                int declared = be16(stream, i - 7);
+                if (declared >= 13 && declared <= KEEP) end = i - 9 + declared;
+                if (end > stream.length) {
+                    keepFrom = i - 9;
+                    held = true;
+                    break;
+                }
+                lastHeader = Arrays.copyOfRange(stream, i - 5, i);
+                if (what == WIFI_INFO) lastWifi = Arrays.copyOfRange(stream, i - 9, end);
+            }
+            if (end > stream.length) {
                 keepFrom = i;
                 held = true;
                 break;
             }
-            if (what == START_SESSION) start(context, stream, i + 6, i + 4 + length);
-            else wifi(context, stream, i + 6, i + 4 + length);
-            keepFrom = i + 4 + length;
-            i = keepFrom - 1;
+            if (what == START_SESSION) start(context, stream, i + 6, end);
+            else if (what == WIFI_INFO) wifi(context, stream, i + 6, end);
+            else if (what == IDENTIFICATION) identification(stream, i + 6, end);
+            // Every other message in the iAP2 ranges, by id and length only. A car that starts a
+            // session the guest ignores is either speaking a shape this port reads differently or
+            // leaving out a parameter the guest needs, and both questions are answered by the
+            // sequence of ids - which costs one line each and never carries a value.
+            else RadioLog.log(TAG, "carplay frame id=0x" + Integer.toHexString(what) + " len=" + length);
+            keepFrom = end;
+            i = end - 1;
         }
         if (!held && keepFrom == stream.length) {
             // Nothing was found at all. Keep only enough to see a marker split across reads.
@@ -74,9 +144,11 @@ final class AccessoryStart {
     private static void start(Context context, byte[] p, int from, int to) {
         String ssid = null, passphrase = null, address = null;
         int security = 0, port = 0;
+        StringBuilder params = new StringBuilder();
         for (int at = from; at + 4 <= to; ) {
             int length = be16(p, at), id = be16(p, at + 2);
             if (length < 4 || at + length > to) break;
+            params.append(params.length() == 0 ? "" : ",").append(id);
             if (id == 1) {
                 for (int w = at + 4; w + 4 <= at + length; ) {
                     int wl = be16(p, w), wid = be16(p, w + 2);
@@ -102,11 +174,35 @@ final class AccessoryStart {
         // The passphrase never goes to the log: this one is the head unit's own network key.
         RadioLog.log(TAG, "carplay start: ssid=" + ssid + " security=" + security + " port=" + port
                 + " endpoint=" + (endpoint == null ? "-" : endpoint.getHostAddress())
-                + " passphrase=" + (passphrase == null || passphrase.isEmpty() ? "none" : "given"));
+                + " passphrase=" + (passphrase == null || passphrase.isEmpty() ? "none" : "given")
+                + " params=[" + params + "] bytes=" + (to - from));
         final String network = ssid;
         final String key = passphrase == null || passphrase.isEmpty() ? null : passphrase;
         final int airplay = port;
         main.post(() -> AccessoryJoin.begin(context, network, key, endpoint, airplay));
+    }
+
+    // What the car says it will send, and what it accepts. One line, because the list decides
+    // whether a message can arrive at all: an accessory that does not list 0x4301 is one the
+    // device has no reason to be waiting for one from.
+    private static void identification(byte[] p, int from, int to) {
+        StringBuilder sent = new StringBuilder();
+        StringBuilder recv = new StringBuilder();
+        for (int at = from; at + 4 <= to; ) {
+            int length = be16(p, at), id = be16(p, at + 2);
+            if (length < 4 || at + length > to) break;
+            if (id == 6 || id == 7) {
+                StringBuilder list = id == 6 ? sent : recv;
+                for (int v = at + 4; v + 2 <= at + length; v += 2) {
+                    if (list.length() > 0) list.append(',');
+                    list.append(String.format("%04x", be16(p, v)));
+                }
+            }
+            at += length;
+        }
+        carDeclaresStartSession = ("," + sent + ",").contains(",4301,");
+        RadioLog.log(TAG, "carplay identification send=[" + sent + "] recv=[" + recv
+                + "] declaresStartSession=" + carDeclaresStartSession);
     }
 
     private static String head(byte[] p, int from, int to) {
@@ -141,9 +237,26 @@ final class AccessoryStart {
                 + " channel=" + channel + " shape=" + shape
                 + " passphrase=" + (passphrase == null || passphrase.isEmpty() ? "none" : "given")
                 + " body=" + head(p, from, to, 96));
+        lastWifiSecurity = security;
         final String network = ssid;
         final String key = passphrase == null || passphrase.isEmpty() ? null : passphrase;
-        main.post(() -> AccessoryJoin.start(context, network, key, null, 0, true));
+        final int airplayChannel = channel;
+        main.post(() -> {
+            // With the guest-joins switch the association is not made here: see
+            // AccessoryJoin.guestJoins(). This port waits for the join the guest asks for.
+            if (AccessoryJoin.guestJoins()) {
+                AccessoryJoin.armOnGuestJoin();
+                return;
+            }
+            AccessoryJoin.start(context, network, key, airplayChannel, null, 0, true);
+            // The car has just named its network on this link, which is the earliest moment this
+            // port may speak a start session: the guest has identified and sent 0x5702, so the
+            // session it will read the frame against is whole.
+            AccessoryJoin.armInject();
+            // The car has just spoken: if the endpoint is already published, this is the frame
+            // to hang the start session on.
+            AccessoryJoin.onCarSpoke();
+        });
     }
 
     private static String field(byte[] p, int from, int to, int want, int shape) {
@@ -176,9 +289,41 @@ final class AccessoryStart {
     }
 
     private static int number(byte[] p, int from, int to, int want, int shape) {
-        String value = field(p, from, to, want, shape);
-        if (value == null || value.isEmpty()) return 0;
-        return value.charAt(0) & 255;
+        // Not through text(): that strips bytes at or below a space, which is every value this
+        // range holds. A box that declares WPA2 writes 0x02 and read back as 0 - "open" - and
+        // the log said so for two rounds. The byte is taken as it lies.
+        int[] range = locate(p, from, to, want, shape);
+        if (range == null || range[1] <= range[0]) return 0;
+        return p[range[0]] & 255;
+    }
+
+    // Where a parameter's value starts and ends, without interpreting it. Mirrors field(), which
+    // reads the same parameters as text for the two that are text.
+    private static int[] locate(byte[] p, int from, int to, int want, int shape) {
+        for (int at = from; at + 4 <= to; ) {
+            int id, length, base, end;
+            if (shape == 3) {
+                id = be16(p, at);
+                length = be16(p, at + 2);
+                base = at + 4;
+                end = Math.min(to, base + length);
+            } else {
+                length = be16(p, at);
+                if (length < 4) return null;
+                id = be16(p, at + 2);
+                base = at + 4;
+                end = Math.min(to, at + length);
+                if (shape == 2) {
+                    int[] inner = locate(p, base, end, want, 1);
+                    if (inner != null) return inner;
+                    at += length;
+                    continue;
+                }
+            }
+            if (id == want) return new int[]{base, end};
+            at = end;
+        }
+        return null;
     }
 
     // Last resort for a key nothing above could place: the other printable run in the message.

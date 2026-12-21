@@ -67,6 +67,39 @@ final class WifiLink {
     private static final byte[] FALLBACK_SSID = "Android Wi-Fi".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FALLBACK_BSSID = {0x02, (byte) 0xd2, 0x7a, 0x00, 0x00, 0x02};
 
+    // The link this port published for en0, kept past the object that published it. Android cannot
+    // be asked about the car's network: a car access point has no upstream, so it never becomes the
+    // default network, and a report built from Android's own state names whatever the phone is
+    // really on - while en0 holds the car's address. The guest then believes it is somewhere else,
+    // and an accessory that named this network is one it never dials. Kept here so a report taken
+    // after the join has been torn down still describes the link the kernel is still using.
+    private static volatile String carSsidKept;
+    private static volatile byte[] carIpKept;
+    private static volatile byte[] carMaskKept;
+    private static volatile byte[] carGwKept;
+    private static volatile byte carSecurityKept = 0;  // SEC_UNKNOWN, declared below
+
+    static void rememberCar(String ssid, byte[] ip, int prefix, byte[] gw, byte security) {
+        if (ssid == null || ssid.isEmpty() || ip == null || ip.length != 4) return;
+        final int bits = prefix <= 0 ? 0 : (int) (0xffffffffL << (32 - Math.min(32, prefix)));
+        carIpKept = ip.clone();
+        carMaskKept = new byte[]{(byte) (bits >>> 24), (byte) (bits >>> 16), (byte) (bits >>> 8), (byte) bits};
+        carGwKept = gw != null && gw.length == 4 ? gw.clone() : new byte[4];
+        carSecurityKept = security;
+        carSsidKept = ssid;
+        // The guest reads this report, and the session that published the link can be gone by the
+        // next time it asks. Re-send now, while the join is still here to describe.
+        refresh();
+    }
+
+    static void forgetCar() {
+        carSsidKept = null;
+        carIpKept = null;
+        carMaskKept = null;
+        carGwKept = null;
+        carSecurityKept = SEC_UNKNOWN;
+    }
+
     static final byte SEC_UNKNOWN = 0;
     static final byte SEC_OPEN = 1;
     static final byte SEC_WEP = 2;
@@ -524,10 +557,38 @@ final class WifiLink {
         boolean group = AccessoryJoin.groupNetwork();
         LinkProperties car = group ? null : AccessoryJoin.linkOf();
         String carSsid = AccessoryJoin.ssidOf();
+        // The join may already be gone while en0 still holds the link it published - the car tore
+        // the session down, or a repeat of its own message replaced it. The remembered link is the
+        // truth then: falling back to Android's state here describes the phone's own network, and
+        // the guest is told it is somewhere the car is not.
+        boolean rememberedLink = false;
+        if (!group && car == null && carSsid == null && carSsidKept != null) {
+            // A remembered link is only worth reporting while an interface still carries it. The
+            // box may be off, and Android keeps naming its SSID long after the hotspot is gone;
+            // telling the guest it holds a network nobody answers on hides exactly the fault the
+            // report exists to show. When nothing carries an address, say so instead.
+            final boolean stillThere = !"none".equals(liveText());
+            carSsid = carSsidKept;
+            associated = stillThere;
+            powered = true;
+            if (stillThere) {
+                security = carSecurityKept;
+                ssidBytes = carSsid.getBytes(StandardCharsets.UTF_8);
+                if (ssidBytes.length > 32) ssidBytes = FALLBACK_SSID;
+            }
+            rememberedLink = true;
+        }
         if (car != null && carSsid != null) {
             props = car;
             caps = null;
-            associated = true;
+            // Reporting the association is what keeps the guest from making one. wifid reads this
+            // report, so a guest told "you are on the car's network" never stages a join of its
+            // own - and its list of known networks stays empty, which is exactly what
+            // APConnectivityHelperCopyCurrentWiFiNetworkInfo reads before an AirPlay browse can
+            // start, so airplayd gives up with -72205 and never asks for _airplay. With the file
+            // present the association is left to the guest (the credentials arrive over the car
+            // link) and this port only publishes the link en0 carries.
+            associated = !guestJoins();
             powered = true;
             security = AccessoryJoin.securityOf();
             ssidBytes = carSsid.getBytes(StandardCharsets.UTF_8);
@@ -601,6 +662,22 @@ final class WifiLink {
                 }
             }
         }
+        // A car access point hands out no default route, so the link above usually carries none and
+        // the gateway reads 0.0.0.0 - which publishLink() already replaces with the car's own
+        // address for en0, because a guest holding a link whose gateway is nothing never starts its
+        // CarPlay side. That fix never reached this report, and the report is what wifid reads: the
+        // same 0.0.0.0 went to the guest while en0 knew better. The remembered link carries the
+        // address the car was reached by, so it fills both fields in.
+        // en0 and this report are two separate paths, and they must not disagree: the guest dials
+        // the address it is told about, and a session that never starts is usually these two
+        // naming different links. What publishLink() handed the kernel is what the guest is told,
+        // whatever Android's own view of the Wi-Fi is - so the address, the mask and the gateway
+        // come from there whenever the car's network is the one being described.
+        if (carSsid != null && !group && carIpKept != null && carMaskKept != null) {
+            ip4 = carIpKept.clone();
+            mask4 = carMaskKept.clone();
+            if (carGwKept != null) gw4 = carGwKept.clone();
+        }
 
         // 88-byte little-endian record: u32 'IDWF' + wifi::Report (84 bytes).
         ByteBuffer b = ByteBuffer.allocate(88).order(ByteOrder.LITTLE_ENDIAN);
@@ -624,11 +701,59 @@ final class WifiLink {
         b.putInt(0);      // reserved[0]
         b.putInt(0);      // reserved[1]
 
+        // What the guest is actually being told. A session that never starts is usually this line
+        // disagreeing with the kernel's own "en0 is ...", so both are worth one line each.
+        if (carSsid != null) {
+            RadioLog.log("iDroidBLE", "carplay report: ssid=" + carSsid + " ip=" + ipText(ip4)
+                    + " gw=" + ipText(gw4) + " kept=" + rememberedLink + " group=" + group
+                    + " assoc=" + associated + " live=" + liveText());
+        }
+
         synchronized (lock) {
             if (!started) return;
             last = b.array();
             fresh = true;
             lock.notifyAll();
+        }
+    }
+
+    // Every interface that carries an IPv4 and is not the phone's own mobile link or a tunnel. This
+    // is what answers "is the car's network really there" - Android's own state keeps naming a
+    // hotspot that has already gone off.
+    private static String liveText() {
+        StringBuilder text = new StringBuilder();
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> all =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (all != null && all.hasMoreElements()) {
+                java.net.NetworkInterface iface = all.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                String name = iface.getName();
+                if (name == null || name.startsWith("rmnet") || name.startsWith("dummy")
+                        || name.startsWith("tun") || name.startsWith("ip6tnl")) continue;
+                for (java.net.InterfaceAddress address : iface.getInterfaceAddresses()) {
+                    if (!(address.getAddress() instanceof Inet4Address)) continue;
+                    if (text.length() > 0) text.append(',');
+                    text.append(name).append(':').append(address.getAddress().getHostAddress());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return text.length() == 0 ? "none" : text.toString();
+    }
+
+    private static String ipText(byte[] raw) {
+        if (raw == null || raw.length != 4) return "-";
+        return (raw[0] & 255) + "." + (raw[1] & 255) + "." + (raw[2] & 255) + "." + (raw[3] & 255);
+    }
+
+    // files/carplay-guest-joins: leave the association to the guest instead of reporting one.
+    // Read every sample, so the two behaviours can be compared without a rebuild.
+    private boolean guestJoins() {
+        try {
+            return app != null && new File(Kernel.home(app), "carplay-guest-joins").exists();
+        } catch (RuntimeException gone) {
+            return false;
         }
     }
 

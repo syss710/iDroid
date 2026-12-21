@@ -36,10 +36,38 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
 
   Radio(Context context) {
     this.context = context;
+    current = this;
     adapter = context.getSystemService(BluetoothManager.class).getAdapter();
     // The controller answers AVDTP in plain Java; this is where its negotiation shows up.
     if (android.util.Log.isLoggable("iDroidBLE", android.util.Log.INFO))
       Avdtp.trace = line -> android.util.Log.i("iDroidBLE", line);
+  }
+
+  // The instance whose link the guest is on. There is one radio and one session, and the panel's
+  // other classes reach it through here to speak a message of their own on that link.
+  private static Radio current;
+
+  // A message for the guest alone, spoken in the middle of the accessory's own stream: the same
+  // channel onData() forwards the car's bytes on. inject(), not data(): the latter is also the
+  // panel's own reader of this link, and a frame put through it comes back as the car's.
+  // The car's own Bluetooth address, which a start session names as its third parameter. Taken
+  // from the device that dialled iAP2 in, not from this phone: the message describes the car.
+  static String peerAddress() {
+    Radio radio = current;
+    if (radio == null || radio.iapPeer == null) return null;
+    try {
+      return radio.iapPeer.getAddress();
+    } catch (RuntimeException gone) {
+      return null;
+    }
+  }
+
+  static boolean injectToGuest(byte[] frame) {
+    Radio radio = current;
+    if (radio == null || radio.incomingMux == null || !radio.incomingMux.ready()
+        || frame == null) return false;
+    radio.incomingMux.inject(frame);
+    return true;
   }
 
   void run(InputStream in, OutputStream out) throws IOException, InterruptedException {
@@ -233,9 +261,17 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
       BluetoothClass cls = peer.getBluetoothClass();
       if (cls != null && cls.getDeviceClass() != 0) cod = cls.getDeviceClass();
       ParcelUuid[] cache = peer.getUuids();
-      UUID[] ids = new UUID[(cache == null ? 0 : cache.length) + 1];
-      for (int i = 0; cache != null && i < cache.length; ++i) ids[i] = cache[i].getUuid();
-      ids[ids.length - 1] = BluetoothReports.CARPLAY_VEHICLE;
+      // The car may already advertise the CarPlay vehicle UUID itself; a second copy in the EIR
+      // is not a second service, so offer the list without it and add it once.
+      java.util.List<UUID> offered = new java.util.ArrayList<>((cache == null ? 0 : cache.length) + 1);
+      for (int i = 0; cache != null && i < cache.length; ++i) {
+        UUID id = cache[i].getUuid();
+        if (BluetoothReports.CARPLAY_VEHICLE.equals(id) || offered.contains(id))
+          continue;
+        offered.add(id);
+      }
+      offered.add(BluetoothReports.CARPLAY_VEHICLE);
+      UUID[] ids = offered.toArray(new UUID[0]);
       found.seen(mac, -50, now);
       found.metadata(mac, cod, name, ids, now, events);
       RadioLog.log("iDroidBLE", "carplay announce " + mac + " " + name
@@ -447,6 +483,9 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
   private BluetoothDevice classic;
   private byte[] address;
   private boolean up, authenticating, encrypted, waitingEncryption, keySent;
+  // The bond notification already offered to the guest, kept so a later pairing request
+  // can be answered with the same key even if the radio no longer reports encryption.
+  private byte[] bondPacket;
   // Public API 37, looked up at runtime to keep the Android 36 build working.
   private Object classicStatus(String method) {
     return statusFor(classic, method);
@@ -635,6 +674,7 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     main.removeCallbacks(encryptionTimeout);
     up = authenticating = encrypted = waitingEncryption = keySent = false;
     algorithm = keySize = 0;
+    bondPacket = null;
     sdp.reset();
     classic = null;
     address = null;
@@ -672,12 +712,24 @@ final class Radio extends BroadcastReceiver implements BluetoothScan.Listener {
     System.arraycopy(address, 0, packet, 3, 6);
     System.arraycopy(token, 0, packet, 9, 16);
     packet[25] = (byte) type;
-    return events.offer(packet);
+    if (!events.offer(packet))
+      return false;
+    bondPacket = packet;
+    return true;
   }
   private void authenticated(int status) {
     if (status == 0) {
       refreshSecurity();
-      if (!notifyBond()) {
+      boolean announced = notifyBond();
+      if (!announced && up && bondPacket != null) {
+        // The link is already bonded on the radio and the guest accepted this same key
+        // earlier in the session. Answering with nothing leaves bluetoothd waiting on a
+        // pairing request that never completes, and carkitd retries it every few seconds.
+        announced = events.offer(bondPacket.clone());
+        if (announced)
+          RadioLog.log("iDroidBLE", "link key re-offered to the guest");
+      }
+      if (!announced) {
         android.util.Log.i("iDroidBLE", "no link key to hand over yet");
         if (!authenticating) {
           authenticating = true;

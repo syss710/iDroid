@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 // Explicitly enabled, secure phone-side RFCOMM endpoint. All control calls
 // and callbacks run on main. Only iOS and the accessory interpret the stream.
@@ -135,6 +136,9 @@ final class IncomingIap {
                 return;
               }
               RadioLog.log(TAG, "Incoming RFCOMM accepted");
+              // A fresh link starts a fresh session on the car's side. The start session this port
+              // speaks is allowed once per link, and a car that was power-cycled gets a new link.
+              AccessoryJoin.onNewLink();
               session.writer.start();
               session.reader.start();
             })) {

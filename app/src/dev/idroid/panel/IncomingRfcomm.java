@@ -273,6 +273,8 @@ final class IncomingRfcomm {
         credits = Math.min(65535, credits + (p[3] & 255));
       if (size != 0) {
         trace("in", p, start, size);
+        // Passed through unchanged. The identification this port rewrites travels the other way
+        // (see data()); rewriting here as well would drain the same buffer on the wrong stream.
         write.accept(Arrays.copyOfRange(p, start, start + size));
         if (creditMode && --granted <= 2 && ready()) {
           byte[] add = {(byte) addr, (byte) 255, 1, 5, 0};
@@ -292,13 +294,45 @@ final class IncomingRfcomm {
     // AirPlay port on it, so let the panel see the same bytes the guest does.
     inbound.accept(bytes);
     trace("out", bytes, 0, bytes.length);
+    // The one place a frame the car sent is changed: its identification gains the start session in
+    // the list of messages it says it sends, and CarPlayAvailability in the list it says it
+    // receives. This has to happen on the way to the guest - 0x1D01 travels car to guest, and the
+    // rewrite that sat on the other direction never ran once.
+    byte[] onward = AccessoryStartSession.declare(bytes);
+    if (onward.length == 0)
+      return;
+    if (onward.length > 32768 - queued) {
+      close();
+      return;
+    }
+    queued += onward.length;
+    pending.add(onward);
+    flush();
+  }
+
+  // Bytes the panel speaks on the car's behalf: handed to the guest and to nobody else.
+  //
+  // Not data(): that one is also the panel's own listening post on this link, so anything put
+  // through it is read back as if the car had said it. A frame built here would be parsed by
+  // AccessoryStart again, logged as the car's own message, and turned into a second join - the
+  // panel arguing with itself. This goes straight into the queue the guest reads.
+  void inject(byte[] bytes) {
+    if (state == State.CLOSED || bytes.length == 0)
+      return;
     if (bytes.length > 32768 - queued) {
       close();
       return;
     }
+    // trace() only writes the log; the loop back into the panel is inbound.accept, which this
+    // path deliberately does not touch. So a message built here can still be accounted for.
+    trace("out", bytes, 0, bytes.length);
     queued += bytes.length;
     pending.add(bytes.clone());
     flush();
+    // Whether it left is not the same question as whether it was queued: the frame goes out one
+    // credit at a time, and a link the car has stopped granting on keeps it here forever.
+    RadioLog.log("iDroidBLE", "iAP2 inject " + bytes.length + "B ready=" + ready()
+        + " credits=" + credits + " left=" + pending.size() + " queued=" + queued);
   }
 
   private void flush() {
