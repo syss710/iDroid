@@ -211,7 +211,7 @@ VERSION_CODE=NNN VERSION_NAME=0.10-umNNN IDROID_APP_ID=dev.idroid.panel.fork sh 
 
 从 `5f902f64` 分出 `cp/upstream-0.13`，先落地 `docs/carplay-smartbox-plan.md`（`589ba70c`），
 再合并 `upstream/main 248d7c4d`（`bf842933`），随后 `ec4a28d7` 修内核。
-2026-12-23：`cp/upstream-0.13` 已**快进合并进 `main`**（现 `f42a7831`，领先 `origin/main` 674 个提交）。
+2026-12-23：`cp/upstream-0.13` 已**快进合并进 `main`**（现 `ea33ae68`，已推送 `origin/main`）。
 
 ### 8.0 分支清理（同日）
 
@@ -219,6 +219,7 @@ VERSION_CODE=NNN VERSION_NAME=0.10-umNNN IDROID_APP_ID=dev.idroid.panel.fork sh 
 （内容都已在 `main`），以及 fork 上 **32 个与 `upstream` 同名分支字节一致的镜像分支**（当初 mirror 推送带上去的，
 上游本身都有，删了不丢内容）。保留 `main`、`cp/upstream-0.12`（基线 `5f902f64`），以及仍有独有提交的
 `bt/pr1370-fork`、`pr1370`/`sf-wireless-carplay`（同一提交 `3e2105e7`）、`sf-guest-bluetooth`、`perf/cpu-render-wq-60fps`。
+这些带独有提交的分支决定暂时保留；本地 6 个分支已全部推送，fork 上现有 9 个分支。
 
 | 项 | 值 |
 |---|---|
