@@ -211,6 +211,7 @@ VERSION_CODE=NNN VERSION_NAME=0.10-umNNN IDROID_APP_ID=dev.idroid.panel.fork sh 
 
 从 `5f902f64` 分出 `cp/upstream-0.13`，先落地 `docs/carplay-smartbox-plan.md`（`589ba70c`），
 再合并 `upstream/main 248d7c4d`（`bf842933`），随后 `ec4a28d7` 修内核。
+2026-12-23：`cp/upstream-0.13` 已**快进合并进 `main`**（`main` = `aadc5378`，领先 `origin/main` 673 个提交）。
 
 | 项 | 值 |
 |---|---|
