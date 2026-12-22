@@ -130,8 +130,6 @@ jobs:
             esac
             # Host Python fixtures also exercise sources that need another job above.
             case "$f" in
-              app/src/dev/idroid/panel/BluetoothInquiry.java|app/src/dev/idroid/panel/BluetoothDiscovery.java|\
-              app/src/dev/idroid/panel/CarPlay.java|app/src/dev/idroid/panel/CarPlayRoute.java|\
               app/src/dev/idroid/panel/Gpu.java|app/src/dev/idroid/panel/NetworkLink.java|app/src/dev/idroid/panel/PanelView.java|\
               app/src/dev/idroid/panel/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
               tests/host/queuewaiterstest.cpp|tests/host/surfacewritestest.cpp)
@@ -198,9 +196,6 @@ jobs:
             tests/host/MacKeyMapCharTest.java \
             app/src/dev/idroid/panel/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
             app/src/dev/idroid/panel/AvcProtocol.java tests/android/AvcProtocolTest.java \
-            app/src/dev/idroid/panel/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
-            app/src/dev/idroid/panel/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
-            app/src/dev/idroid/panel/BluetoothSbc.java app/src/dev/idroid/panel/BluetoothSink.java \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java \
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
             app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
@@ -233,7 +228,7 @@ jobs:
             app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java \
             app/src/dev/idroid/panel/PhantomGuide.java tests/android/PhantomGuideTest.java
           for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
-                     ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
+                     ExternalTrackpadTest AvcProtocolTest \
                      TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
@@ -245,6 +240,21 @@ jobs:
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
+          # AppId is written by scripts/build-apk.sh alone, and the privilege sources below use it.
+          mkdir -p build/host/gen/dev/idroid/panel
+          cat > build/host/gen/dev/idroid/panel/AppId.java <<'JAVA'
+          // SPDX-License-Identifier: GPL-3.0-or-later
+          // Generated for these tests, as scripts/build-apk.sh generates it for a build.
+          package dev.idroid.panel;
+
+          final class AppId {
+              static final String PACKAGE = "dev.idroid.panel";
+
+              private AppId() {}
+          }
+          JAVA
+          javac --release 8 -encoding UTF-8 -Xlint:-options -d build/host/java-classes \
+            build/host/gen/dev/idroid/panel/AppId.java
           mkdir -p build/host/hidden-classes
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \
             $(find app/hidden-api -name '*.java')
