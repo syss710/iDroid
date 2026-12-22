@@ -42,6 +42,8 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "shm.h"
+#include "sigpending.h"
 #include "threads.h"
 #include "trap.h"
 #include "vm.h"
@@ -801,10 +803,13 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
   constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
+  // ARM_DEBUG_STATE64_COUNT (bvr, bcr, wvr, wcr: 16 u64 each, then mdscr_el1: u64)
+  constexpr uint32_t kDebugWords = 130;
   uint32_t head = flavor == 1 ? 2 : 0;
   if (flavor == 17 ? *count < kNeonWords
       : flavor == 7 ? *count < kExcWords
-                    : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
+      : flavor == 15 ? *count < kDebugWords
+                     : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     if (!thread_get_state_logged(flavor, *count))
       logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
@@ -812,6 +817,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   if (flavor == 7) {
     memset(out, 0, kExcWords * sizeof(uint32_t));
     *count = kExcWords;
+    return 0;
+  }
+  if (flavor == 15) {
+    // ARM_DEBUG_STATE64: XNU answers zeros for a thread that never had debug state set, and
+    // no thread here has: nothing sets breakpoints, watchpoints or single step
+    // (thread_set_state and task_set_state are not answered).
+    memset(out, 0, kDebugWords * sizeof(uint32_t));
+    *count = kDebugWords;
     return 0;
   }
   ucontext_t* uc = nullptr;
@@ -1624,10 +1637,13 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     char buf[4096];
     for (long n; fd >= 0 && (n = syscall(SYS_getdents64, fd, buf, sizeof buf)) > 0;) {
-      for (long at = 0; at < n;) {
+      for (long at = 0; at + 20 <= n;) {
         // linux_dirent64: ino, off, reclen (u16 at 16), type, name (at 19)
         uint16_t len;
         memcpy(&len, buf + at + 16, 2);
+        if (len < 20 || len > n - at) break;
+        const size_t name_cap = static_cast<size_t>(len - 19);
+        if (memchr(buf + at + 19, '\0', name_cap) == nullptr) break;
         int tid = atoi(buf + at + 19);
         at += len;
         if (tid <= 0 || tid == self) continue;
@@ -1735,16 +1751,15 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // the suspender sends again. thread_terminate_port's ends the thread here, and in a call
     // it returns to the call, whose blocked wait it has interrupted (no SA_RESTART).
     ThreadHost* th = current_thread();
-    if (th) {
-      if (vm::in_guest(pc)) {
-        stop_if_suspended(th, uc);
-      } else if (sig == kTerminateSignal) {
-        if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
-          const int saved = errno;
-          word->fetch_add(1, std::memory_order_release);
-          syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
-          errno = saved;
-        }
+    if (th && vm::in_guest(pc)) {
+      stop_if_suspended(th, uc);
+    } else if (sig == kTerminateSignal) {
+      shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // ends a watch as it does a futex wait
+      if (auto* word = th ? __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE) : nullptr) {
+        const int saved = errno;
+        word->fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        errno = saved;
       }
     }
     return;
@@ -1775,6 +1790,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       }
       return;
     }
+    shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // in the kernel: ends a watch (shm::spin_for_change) as it would a futex wait
     if (dsig == 20 && g_sigchld_autoreap.load(std::memory_order_acquire) &&
         !g_sigchld_caught.load(std::memory_order_acquire)) {
       return;
@@ -2270,6 +2286,18 @@ bool guest_signal_has_pending(ThreadHost* th) {
   uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
   uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
   return ((th_pend | gl_pend) & ~mask) != 0;
+}
+
+uint32_t guest_sigpending(ThreadHost* th) {
+  sigset_t host;
+  sigemptyset(&host);
+  sigpending(&host);
+  const uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+  const uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
+  const uint32_t mask = th ? th->guest_sigmask : read_host_sigmask_darwin();
+  return sigpending_set(th_pend, gl_pend, host, mask, [](int dsig) {
+    return is_deliverable_darwin_sig(dsig) ? proc::darwin_signal_to_linux(dsig) : 0;
+  });
 }
 
 bool guest_sigchld_autoreap() {

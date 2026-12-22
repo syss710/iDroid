@@ -52,6 +52,7 @@ using namespace idroid;
 
 namespace idroid {
 char g_exe_path[1024];
+bool g_carplay = false;
 }
 
 namespace {
@@ -61,8 +62,9 @@ void usage() {
           "usage: ikernel --root DIR [--android-bluetooth|--usb-bluetooth] [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--casefold-volume PATH] "
-          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
+          "[--p-cores PROGRAMS] [--e-cores PROGRAMS] "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -76,7 +78,8 @@ uint32_t parse_log(const char* s) {
       {"frames", Log::kFrames}, {"bluetooth", Log::kBluetooth}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
-  for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
+  char* save = nullptr;
+  for (char* tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(nullptr, ",", &save))
     for (auto& n : kNames)
       if (strcmp(tok, n.n) == 0) m |= static_cast<uint32_t>(n.l);
   return m;
@@ -87,7 +90,10 @@ uint32_t parse_log(const char* s) {
 void host_rejects_syscall(int, siginfo_t* si, void*) {
   char line[96];
   int n = snprintf(line, sizeof line, "ikernel: the host's seccomp filter rejects system call %d\n", si->si_syscall);
-  if (write(2, line, static_cast<size_t>(n)) < 0) {}
+  if (n > 0) {
+    const size_t len = static_cast<size_t>(n) >= sizeof line ? sizeof line - 1 : static_cast<size_t>(n);
+    if (write(2, line, len) < 0) {}
+  }
   _exit(126);
 }
 
@@ -229,12 +235,20 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--casefold-volume") && !fold_volume && i + 1 < argc) fold_volume = argv[++i];
     else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
+    else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
+    else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
+    else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
+      const int us = atoi(argv[++i]);
+      shm::g_spin_cap_us = us <= 0 ? 0 : us > 10000 ? 10000 : static_cast<uint32_t>(us);
+    }
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else if (!strcmp(argv[i], "--stderr-for") && i + 1 < argc) snprintf(g_stderr_only, sizeof g_stderr_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();
+  // With one CPU what a watcher waits for can only come once it stops.
+  if (sysconf(_SC_NPROCESSORS_ONLN) <= 1) shm::g_spin_cap_us = 0;
   proc::g_sileo_enabled = sileo_enabled;
   proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
   if (sileo_enabled) {
@@ -351,7 +365,7 @@ int main(int argc, char** argv) {
   // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
-  trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
+  trap::init_boot_session();
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes

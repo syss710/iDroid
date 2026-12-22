@@ -5,10 +5,12 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -709,8 +711,10 @@ void test_concurrent_rename_during_adpf_selection() {
         "ADPF session count matches ranked threads with no out-of-bounds read");
 }
 
+constexpr int64_t kGuestWorkTestPeriodNs = 1000000000 / 144;
+
 void test_guest_work() {
-  constexpr int64_t ms = 1000000, period = 1000000000 / 144;
+  constexpr int64_t ms = 1000000, period = kGuestWorkTestPeriodNs;
   uint64_t ns = 0;
   auto parse = [&](const std::string& text) {
     return GuestWork::parse_runtime(text.data(), text.size(), &ns);
@@ -729,7 +733,7 @@ void test_guest_work() {
   seams.guest_runtime = seam_runtime;
   FrameHint hint(seam_say, seams, &fake);
   for (int id : {500, 501, 502, 503}) hint.add_guest(id, id == 501);
-  auto frame = [&](int64_t elapsed, int64_t cpu, bool drawn = true, int64_t p = period) {
+  auto frame = [&](int64_t elapsed, int64_t cpu, bool drawn = true, int64_t p = kGuestWorkTestPeriodNs) {
     fake.now += elapsed;
     fake.runtime[502] += cpu;
     fake.runtime[503] += ms / 3;
@@ -1303,13 +1307,17 @@ void test_parse_proc_stat() {
   check(FrameHint::classify_vgpu_role("rvg-control") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-refresh") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-ring0-2") == FrameHint::VgpuRole::kControl &&
+            FrameHint::classify_vgpu_role("reims-vgpu.rt-h") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-lane-0x1000") == FrameHint::VgpuRole::kLane &&
             FrameHint::classify_vgpu_role("rvg-queue-0") == FrameHint::VgpuRole::kQueue &&
             FrameHint::classify_vgpu_role("rvg-helper") == FrameHint::VgpuRole::kOther &&
             FrameHint::classify_vgpu_role("rvg-surfaces-0") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("rvg-views-0") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("rvg-into-pages-") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("reims-vgpu.page") == FrameHint::VgpuRole::kOther &&
             FrameHint::classify_vgpu_role("ImageReader-117") == FrameHint::VgpuRole::kOther &&
             FrameHint::classify_vgpu_role("mali-event-hand") == FrameHint::VgpuRole::kOther,
-        "kVgpu sub-roles rank control/ring0, lanes, support/driver workers and queues");
+        "kVgpu sub-roles rank control/ring0/handoff, lanes, support/copy/driver workers and queues");
 }
 
 void test_active_vgpu_evicts_sleeping_queues_without_idle_churn() {
@@ -1756,6 +1764,473 @@ void test_session_creates_with_panel_target() {
         "host and guest sessions pass 75% panel refresh target to createSession");
 }
 
+void test_snapshot_filters_exited_threads() {
+  static std::unordered_map<int32_t, bool>* alive_map = nullptr;
+  std::unordered_map<int32_t, bool> alive;
+  alive_map = &alive;
+
+  Fake fake;
+  g = &fake;
+  fake.self = 10;
+  fake.threads = {10, 11};
+  auto seams = test_seams();
+  seams.thread_alive = [](int32_t tid) {
+    auto it = alive_map->find(tid);
+    return it != alive_map->end() && it->second;
+  };
+  FrameHint hint(seam_say, seams, &fake);
+  hint.report(4000000, 8000000, true, true);
+  check(fake.scans == 1 && fake.creates == 1, "initial live scan creates host session");
+
+  // Placement scan captures 35 threads including short-lived rvg-queue TID 5953, which exits
+  // before FrameHint::report() consumes the snapshot within 500 ms.
+  std::vector<FrameHint::Thread> snap;
+  snap.push_back({10, "display-link"});
+  alive[10] = true;
+  snap.push_back({11, "reims-vgpu.wind"});
+  alive[11] = true;
+  snap.push_back({5953, "rvg-queue-7", 50});
+  alive[5953] = false;  // exited after offer_threads()
+  for (int32_t tid = 6000; tid < 6032; ++tid) {
+    snap.push_back({tid, "rvg-queue-" + std::to_string(tid - 6000), 1});
+    alive[tid] = true;
+  }
+  fake.refuse_tid = 5953;  // would fail setThreads with EINVAL if not filtered out first
+  fake.now += 1900000000;
+  hint.offer_threads(snap);
+  fake.now += 200000000;  // 200 ms old snapshot, >= 2 s since last refresh
+  hint.report(4000000, 8000000, true, true);
+
+  check(fake.sets == 1, "stale exited snapshot TID is filtered before setThreads (no failed Binder call)");
+  check(fake.scans == 1, "filtering exited snapshot TID avoids synchronous /proc rescan on present thread");
+  check(fake.set_to.size() == 1 && fake.set_to[0].size() == 31,
+        "all 31 ADPF slots are filled with live threads");
+  const auto& chosen = fake.set_to[0];
+  check(std::find(chosen.begin(), chosen.end(), 5953) == chosen.end(),
+        "exited TID 5953 is omitted from setThreads");
+}
+
+void test_guest_reprunes_on_transient_exit() {
+  // 1) On createSession: newest app (508, ranked at index 2 behind compositor & SpringBoard)
+  // exits right between prune_guests() and createSession. Re-pruning keeps all 9 live threads
+  // instead of collapsing down to cap=5 -> 3 -> 2.
+  {
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.cap = 5;
+    fake.guests[400] = "backboardd";
+    fake.guests[500] = "SpringBoard";
+    for (int32_t tid = 501; tid <= 508; ++tid) fake.guests[tid] = "App";
+    auto seams = test_seams();
+    seams.create = [](void*, const int32_t* tids, size_t size, int64_t target) -> void* {
+      ++g->creates;
+      g->asked.push_back(size);
+      g->made.emplace_back(tids, tids + size);
+      g->made_targets.push_back(target);
+      if (std::find(tids, tids + size, 508) != tids + size) {
+        g->guests.erase(508);  // simulate transient exit during createSession
+        return nullptr;
+      }
+      return static_cast<void*>(g);
+    };
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(400, true);
+    hint.add_guest(500);
+    for (int32_t tid = 501; tid <= 508; ++tid) hint.add_guest(tid);
+    hint.report(4000000, 8000000);
+    std::vector<int32_t> want = {400, 500, 501, 502, 503, 504, 505, 506, 507};
+    check(fake.asked == std::vector<size_t>({1, 10, 9}),
+          "transient guest exit on createSession re-prunes and retries 9 live threads without shrinking to cap");
+    check(fake.made.back() == want, "retried guest session retains all 9 surviving iOS threads");
+    check(logged("were refused") == 0, "recovered guest transient exit is not logged as a refusal");
+  }
+
+  // 2) On setThreads: two new apps (508 dying, 509 surviving) trigger setThreads failure on 508;
+  // re-prune drops 508 and updates to all 10 live threads without collapsing the session.
+  {
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.cap = 5;
+    fake.guests[400] = "backboardd";
+    fake.guests[500] = "SpringBoard";
+    for (int32_t tid = 501; tid <= 507; ++tid) fake.guests[tid] = "App";
+    auto seams = test_seams();
+    seams.set_threads = [](void*, const pid_t* tids, size_t size) -> int {
+      ++g->sets;
+      g->set_to.emplace_back(tids, tids + size);
+      if (std::find(tids, tids + size, 508) != tids + size) {
+        g->guests.erase(508);
+        return -1;
+      }
+      if (std::find(tids, tids + size, 510) != tids + size) {
+        g->guests.erase(510);
+        return -1;
+      }
+      return 0;
+    };
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(400, true);
+    hint.add_guest(500);
+    for (int32_t tid = 501; tid <= 507; ++tid) hint.add_guest(tid);
+    hint.report(4000000, 8000000);
+
+    fake.guests[508] = "DyingApp";
+    fake.guests[509] = "LiveApp";
+    hint.add_guest(508);
+    hint.add_guest(509);
+    fake.now += 10000000;
+    hint.report(4000000, 8000000);
+    std::vector<int32_t> want10 = {400, 500, 501, 502, 503, 504, 505, 506, 507, 509};
+    check(fake.sets == 2 && fake.set_to.back() == want10,
+          "setThreads failure from dying guest re-prunes and admits surviving app without shrinking");
+
+    // When the sole newly added app (510) exits during setThreads, re-pruning matches the
+    // existing 10-thread session and avoids an extra setThreads call.
+    fake.guests[510] = "BriefApp";
+    hint.add_guest(510);
+    fake.now += 10000000;
+    hint.report(4000000, 8000000);
+    check(fake.sets == 3, "re-prune matching current guest session skips redundant setThreads");
+  }
+
+  // 3) If the only guest thread exits during createSession, re-prune closes/skips cleanly
+  // without logging a false refusal.
+  {
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.guests[600] = "SoleApp";
+    auto seams = test_seams();
+    seams.create = [](void*, const int32_t* tids, size_t size, int64_t target) -> void* {
+      ++g->creates;
+      g->asked.push_back(size);
+      g->made.emplace_back(tids, tids + size);
+      g->made_targets.push_back(target);
+      if (size == 1 && tids[0] == 600) {
+        g->guests.erase(600);
+        return nullptr;
+      }
+      return static_cast<void*>(g);
+    };
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(600);
+    hint.report(4000000, 8000000);
+    check(logged("were refused") == 0,
+          "sole guest thread exiting during createSession does not log a false refusal");
+  }
+}
+
+void test_live_proc_drops_vanished_host_tid() {
+  int32_t exited_tid = 0;
+  std::thread t([&] { exited_tid = static_cast<int32_t>(syscall(SYS_gettid)); });
+  t.join();
+  const int32_t self_tid = static_cast<int32_t>(syscall(SYS_gettid));
+  check(exited_tid > 0 && exited_tid != self_tid, "captured a distinct exited Linux TID");
+
+  // Linux wakes pthread_join via CLONE_CHILD_CLEARTID before completing task teardown; wait
+  // briefly until tgkill reports ESRCH and procfs entries are gone before running the test.
+  char stat_path[48];
+  char comm_path[48];
+  snprintf(stat_path, sizeof stat_path, "/proc/self/task/%d/stat", exited_tid);
+  snprintf(comm_path, sizeof comm_path, "/proc/self/task/%d/comm", exited_tid);
+  const pid_t pid = getpid();
+  bool exited_gone = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (true) {
+    errno = 0;
+    const bool tgkill_esrch =
+        syscall(SYS_tgkill, pid, static_cast<pid_t>(exited_tid), 0) != 0 && errno == ESRCH;
+    const bool proc_gone = access(stat_path, F_OK) != 0 && access(comm_path, F_OK) != 0;
+    if (tgkill_esrch && proc_gone) {
+      exited_gone = true;
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  check(exited_gone, "joined thread disappears from tgkill (ESRCH) and procfs within timeout");
+  if (!exited_gone) return;
+
+  // 1) Direct /proc/self/task/<tid>/stat+comm classification skips ENOENT/ESRCH exited TIDs
+  // when thread_alive confirms the thread is gone, instead of keeping them as ThreadKind::kHost.
+  {
+    Fake fake;
+    g = &fake;
+    fake.threads = {self_tid, exited_tid};
+    std::sort(fake.threads.begin(), fake.threads.end());
+    FrameHint::Seams seams;
+    seams.threads = seam_threads;
+    seams.now = seam_now;
+    seams.self = []() { return static_cast<int32_t>(syscall(SYS_gettid)); };
+    seams.thread_alive = &FrameHint::proc_thread_alive;
+    seams.guest_comm = seam_guest_comm;
+    seams.create = seam_create;
+    seams.update_target = seam_update_target;
+    seams.report = seam_report;
+    seams.close = seam_close;
+    seams.set_threads = seam_set_threads;
+    seams.preferred_rate = seam_preferred_rate;
+
+    FrameHint hint(seam_say, seams, &fake);
+    hint.report(4000000, 8000000);
+    check(fake.made.size() == 1 && fake.made[0] == std::vector<int32_t>{self_tid},
+          "live direct_proc_stat scan drops exited TID via ENOENT/ESRCH");
+  }
+
+  // 2) Production defaults (seams.threads == nullptr, seams.thread_kind == nullptr) automatically
+  // wire proc_thread_alive (tgkill) and filter exited TIDs out of offer_threads() snapshots.
+  {
+    Fake fake;
+    g = &fake;
+    FrameHint::Seams seams;
+    seams.now = seam_now;
+    seams.guest_comm = seam_guest_comm;
+    seams.create = seam_create;
+    seams.update_target = seam_update_target;
+    seams.report = seam_report;
+    seams.close = seam_close;
+    seams.set_threads = seam_set_threads;
+    seams.preferred_rate = seam_preferred_rate;
+
+    FrameHint hint(seam_say, seams, &fake);
+    hint.report(4000000, 8000000, true, true);
+    check(fake.made.size() == 1 &&
+              std::find(fake.made[0].begin(), fake.made[0].end(), self_tid) != fake.made[0].end(),
+          "production procfs defaults create host session containing self TID");
+    fake.now += 2000000000;
+    hint.offer_threads({{self_tid, "display-link"}, {exited_tid, "rvg-queue-0", 10}});
+    hint.report(4000000, 8000000, true, true);
+    const bool leaked_exited =
+        !fake.set_to.empty() &&
+        std::find(fake.set_to.back().begin(), fake.set_to.back().end(), exited_tid) !=
+            fake.set_to.back().end();
+    check(!leaked_exited,
+          "live production defaults wire tgkill and filter exited snapshot TID before setThreads");
+  }
+}
+
+void test_no_import_workers_and_fresh_other_priority() {
+  for (const char* comm :
+       {"reims-vgpu.rt-h", "reims-vgpu.rt-h\n", "reims-vgpu.rt-handed-on", "reims-vgpu.page",
+        "reims-vgpu.page\n", "reims-vgpu.page-copy.0", "rvg-into-pages-", "rvg-into-pages-\n",
+        "rvg-into-pages-0", "rvg-views-0", "rvg-views-12\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+  }
+  for (const char* comm : {"reims-vgpu.rt-", "reims-vgpu.pag", "reims-vgpu.pres", "reims-vgpu.prec",
+                           "rvg-into-pages", "rvg-views-", "rvg-views-age", "rvg-views-age\n",
+                           "rvg-views-let-g", "rvg-views-0x"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+  }
+
+  // 1) On 5-cap and 6-cap devices, early-TID completion-handoff, staged-copy, and views workers
+  // never displace self, reims-vgpu.wind, or the four core kFrame threads; once slots past kFrame
+  // are available, reims-vgpu.rt-h (kControl) enters ahead of kOther workers and kHost threads,
+  // while rvg-views-age and rvg-views-let-g remain excluded in kLibrary.
+  {
+    static const std::vector<FrameHint::Thread>* comm_table = nullptr;
+    const std::vector<FrameHint::Thread> entries = {
+        {101, "gpu-host"},
+        {105, "rvg-views-age"},
+        {106, "rvg-views-let-g"},
+        {110, "reims-vgpu.page"},
+        {111, "rvg-into-pages-"},
+        {112, "rvg-views-0"},
+        {113, "reims-vgpu.rt-h"},
+        {500, "m2v-submit"},
+        {501, "m2v-complete"},
+        {502, "gpu-service"},
+        {503, "display-link"},
+        {600, "reims-vgpu.wind"},
+        {950, "reporter"},
+    };
+    comm_table = &entries;
+    auto comm_seams = [] {
+      auto seams = test_seams();
+      seams.thread_kind = [](int32_t tid) {
+        for (const FrameHint::Thread& entry : *comm_table)
+          if (entry.tid == tid) return FrameHint::classify_comm(entry.comm.c_str());
+        return FrameHint::ThreadKind::kHost;
+      };
+      seams.vgpu_role = [](int32_t tid) {
+        for (const FrameHint::Thread& entry : *comm_table)
+          if (entry.tid == tid) return FrameHint::classify_vgpu_role(entry.comm.c_str());
+        return FrameHint::VgpuRole::kOther;
+      };
+      return seams;
+    };
+
+    {
+      Fake fake;
+      g = &fake;
+      fake.self = 950;
+      fake.cap = fake.refuse_above = 5;
+      for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+      FrameHint hint(seam_say, comm_seams(), &fake);
+      second(hint);
+      check(fake.made.size() == 2 &&
+                fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502}),
+            "under cap 5, early-TID reims-vgpu.rt-h/page/into-pages/views stay behind core kFrame threads");
+    }
+    {
+      Fake fake;
+      g = &fake;
+      fake.self = 950;
+      fake.cap = fake.refuse_above = 6;
+      for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+      FrameHint hint(seam_say, comm_seams(), &fake);
+      second(hint);
+      check(fake.made.size() == 2 &&
+                fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503}),
+            "under cap 6, all four core kFrame threads stay ahead of no-import kVgpu workers");
+    }
+    {
+      Fake fake;
+      g = &fake;
+      fake.self = 950;
+      fake.cap = fake.refuse_above = 8;
+      for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+      FrameHint hint(seam_say, comm_seams(), &fake);
+      second(hint);
+      check(fake.made.size() == 2 &&
+                fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503, 113, 110}),
+            "past kFrame, reims-vgpu.rt-h (kControl) ranks ahead of kOther workers and kHost threads while age/let-go stay excluded");
+    }
+  }
+
+  // 2) Under MediaTek's 31-thread ADPF cap filled with sleeping boot-time rvg-queue-* daemons,
+  // lazily spawned 0-tick reims-vgpu.rt-h (kControl), rvg-into-pages-, reims-vgpu.page,
+  // rvg-views-0, and replacement ImageReader-* (kOther) evict sleeping rvg-queue-* immediately,
+  // stay protected across idle pauses and fresh rvg-lane-* bursts with zero setThreads churn.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 10;
+    fake.threads = {10, 11};
+    FrameHint hint(seam_say, test_seams(), &fake);
+    auto has_tid = [](const std::vector<int32_t>& tids, int32_t want) {
+      return std::find(tids.begin(), tids.end(), want) != tids.end();
+    };
+    fake.now = 1000000000;
+    hint.report(5000000, 8333333, true, true);
+
+    std::vector<FrameHint::Thread> snap = {
+        {10, "display-link-rx", 4}, {11, "reims-vgpu.wind", 6}, {12, "m2v-submit", 8},
+        {13, "m2v-complete", 7},    {14, "gpu-service", 5},     {15, "display-link", 3},
+        {16, "rvg-control", 9},     {110, "ImageReader-117", 4}, {115, "mali-event-hand", 5},
+    };
+    for (int32_t tid = 200; tid < 230; ++tid)
+      snap.push_back({tid, "rvg-queue-" + std::to_string(tid - 200), 10});
+    auto step = [&]() {
+      fake.now += 2000000000;
+      hint.offer_threads(snap);
+      hint.report(5000000, 8333333, true, true);
+    };
+
+    step();
+    check(fake.sets == 1 && fake.set_to.back().size() == 31 && has_tid(fake.set_to.back(), 221) &&
+              !has_tid(fake.set_to.back(), 222),
+          "initial 31-thread session fills remaining slots with sleeping boot-time rvg-queue-* daemons");
+
+    // Lazy spawn at 0 ticks: completion handoff, staged download, 3x parallel page-copy pool,
+    // views worker, replacement ImageReader-118, plus excluded age/let-go background threads.
+    snap.push_back({5001, "reims-vgpu.rt-h", 0});
+    snap.push_back({5002, "rvg-into-pages-", 0});
+    snap.push_back({5003, "reims-vgpu.page", 0});
+    snap.push_back({5004, "reims-vgpu.page", 0});
+    snap.push_back({5005, "reims-vgpu.page", 0});
+    snap.push_back({5006, "rvg-views-0", 0});
+    snap.push_back({5007, "ImageReader-118", 0});
+    snap.push_back({5008, "rvg-views-age", 50});
+    snap.push_back({5009, "rvg-views-let-g", 50});
+    step();
+    const auto& after_spawn = fake.set_to.back();
+    check(fake.sets == 2 && after_spawn.size() == 31 && has_tid(after_spawn, 16) &&
+              has_tid(after_spawn, 110) && has_tid(after_spawn, 115) &&
+              has_tid(after_spawn, 5001) && has_tid(after_spawn, 5002) &&
+              has_tid(after_spawn, 5003) && has_tid(after_spawn, 5004) &&
+              has_tid(after_spawn, 5005) && has_tid(after_spawn, 5006) &&
+              has_tid(after_spawn, 5007) && !has_tid(after_spawn, 5008) &&
+              !has_tid(after_spawn, 5009) && !has_tid(after_spawn, 221),
+          "fresh 0-tick reims-vgpu.rt-h, staged-copy, views, and replacement ImageReader evict sleeping rvg-queue-* under 31-cap");
+
+    // Idle stability: 0 ticks and 1-tick noise on evicted queues produce zero setThreads churn.
+    step();
+    for (FrameHint::Thread& t : snap)
+      if (t.tid >= 215 && t.tid < 230) t.ticks += 1;
+    step();
+    check(fake.sets == 2,
+          "promoted no-import and replacement display-reader workers stay warm at idle without setThreads churn");
+
+    // Fresh foreground lanes evict remaining sleeping queues, keeping reims-vgpu.rt-h and kOther intact.
+    snap.push_back({5101, "rvg-lane-0x1000", 0});
+    snap.push_back({5102, "rvg-lane-0x2000", 0});
+    step();
+    const auto& after_lanes = fake.set_to.back();
+    check(fake.sets == 3 && after_lanes.size() == 31 && has_tid(after_lanes, 5001) &&
+              has_tid(after_lanes, 5002) && has_tid(after_lanes, 5003) &&
+              has_tid(after_lanes, 5006) && has_tid(after_lanes, 5007) &&
+              has_tid(after_lanes, 5101) && has_tid(after_lanes, 5102),
+          "fresh foreground lanes evict sleeping queues before held reims-vgpu.rt-h and kOther workers");
+
+    // Same-TID recycled respawn: unheld tid 229 (previously sleeping rvg-queue-29 with ticks=11)
+    // is recycled as 0-tick ImageReader-119 (kOther, fresh_vgpu=true) with the same TID roster;
+    // it promotes immediately over a sleeping rvg-queue-* without needing >= 2 ticks.
+    for (FrameHint::Thread& t : snap) {
+      if (t.tid == 229) {
+        t.comm = "ImageReader-119";
+        t.ticks = 0;
+      }
+    }
+    step();
+    check(fake.sets == 4 && fake.set_to.back().size() == 31 && has_tid(fake.set_to.back(), 229) &&
+              has_tid(fake.set_to.back(), 5001) && has_tid(fake.set_to.back(), 5002),
+          "same-TID recycled 0-tick kOther respawn promotes over sleeping rvg-queue-* under 31-cap");
+  }
+
+  // 3) When a capped session has no sleeping rvg-queue-* left to evict (all kVgpu slots held by
+  // kControl and kOther), a fresh 0-tick kOther does not displace held kOther or churn at idle.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 10;
+    fake.threads = {10, 11};
+    fake.cap = fake.refuse_above = 8;
+    FrameHint hint(seam_say, test_seams(), &fake);
+    auto has_tid = [](const std::vector<int32_t>& tids, int32_t want) {
+      return std::find(tids.begin(), tids.end(), want) != tids.end();
+    };
+    fake.now = 1000000000;
+    hint.report(5000000, 8333333, true, true);
+    std::vector<FrameHint::Thread> snap = {
+        {10, "display-link-rx", 4}, {11, "reims-vgpu.wind", 6}, {12, "m2v-submit", 8},
+        {13, "m2v-complete", 7},    {14, "gpu-service", 5},     {15, "display-link", 3},
+        {16, "rvg-control", 9},     {110, "ImageReader-117", 4},
+    };
+    fake.threads.clear();
+    for (const auto& t : snap) fake.threads.push_back(t.tid);
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.sets == 1 && fake.set_to.back().size() == 8 && has_tid(fake.set_to.back(), 110),
+          "8-cap session holds 6 core threads, rvg-control, and ImageReader-117");
+    snap.push_back({5003, "reims-vgpu.page", 0});
+    fake.threads.push_back(5003);
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.set_to.back().size() == 8 && has_tid(fake.set_to.back(), 16) &&
+              has_tid(fake.set_to.back(), 110) && !has_tid(fake.set_to.back(), 5003),
+          "fresh 0-tick kOther does not displace held kControl or held kOther when no sleeping queue remains");
+    const int sets_after = fake.sets;
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.sets == sets_after, "unadmitted kOther does not churn setThreads on subsequent idle refresh");
+  }
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -1796,6 +2271,10 @@ int main() {
   test_refused_same_tid_rotation_keeps_session_size();
   test_reporter_handoff_with_vgpu_ticks();
   test_session_creates_with_panel_target();
+  test_snapshot_filters_exited_threads();
+  test_guest_reprunes_on_transient_exit();
+  test_live_proc_drops_vanished_host_tid();
+  test_no_import_workers_and_fresh_other_priority();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
