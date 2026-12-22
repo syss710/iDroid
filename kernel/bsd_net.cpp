@@ -5471,10 +5471,16 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         dest_port = ntohs(reinterpret_cast<const sockaddr_in6&>(addr.storage).sin6_port);
       if (!e && a[4] && a[2] && dest_port == 5353 && vm::range_in_guest(a[1], a[2])) {
         char head[65] = {};
-        const auto* text = static_cast<const uint8_t*>(gp<void>(a[1]));
         const uint64_t shown = std::min<uint64_t>(a[2], sizeof head - 1);
-        for (uint64_t i = 0; i < shown; ++i) head[i] = (text[i] >= 0x20 && text[i] < 0x7f) ? text[i] : '.';
-        ILOG(kMissing, "mdns send len=%llu: %s", static_cast<unsigned long long>(a[2]), head);
+        // Read the bytes rather than trusting the guest's pointer: the guest can unmap them
+        // between the range check and the copy.
+        if (copy_in(head, a[1], shown)) {
+          for (uint64_t i = 0; i < shown; ++i) {
+            const auto c = static_cast<unsigned char>(head[i]);
+            if (c < 0x20 || c >= 0x7f) head[i] = '.';
+          }
+          ILOG(kMissing, "mdns send len=%llu: %s", static_cast<unsigned long long>(a[2]), head);
+        }
       }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -5505,8 +5511,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       // a connected one names its peer itself, and it is the session's audio just the same.
       if (!e && a[4]) accessory_send_route(fd, addr.storage, a[2]);
       else if (!e) accessory_send_route_peer(fd, a[2]);
-      if (!e && !a[4] && a[2] && vm::range_in_guest(a[1], a[2]))
-        accessory_note_send(fd, gp<const void>(a[1]), a[2]);
+      if (!e && !a[4] && a[2] && vm::range_in_guest(a[1], a[2])) {
+        // The diagnostic keeps at most kAccessoryDump bytes, and reads them here rather than
+        // through the guest's pointer, which the guest can unmap before they are printed.
+        std::vector<uint8_t> note(std::min<size_t>(a[2], kAccessoryDump));
+        if (copy_in(note.data(), a[1], note.size())) accessory_note_send(fd, note.data(), a[2]);
+      }
       auto send = [&] {
         if (!control.empty()) {
           iovec vec{reinterpret_cast<void*>(a[1]), a[2]};

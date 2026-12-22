@@ -655,15 +655,17 @@ void dump_a80211_payload(char dir, const A80211Req& req) {
   }
   if (!req.req_data || !req.req_len) return;
   if (!vm::range_in_guest(req.req_data, req.req_len)) return;
-  const uint8_t* p = gp<uint8_t>(req.req_data);
   const size_t len = std::min<size_t>(req.req_len, kDumpBytes);
+  // Read the payload rather than trusting the guest's pointer: what is logged is a copy.
+  std::vector<uint8_t> payload(len);
+  if (len && !trap::copy_in(payload.data(), req.req_data, len)) return;
   static const char digits[] = "0123456789abcdef";
   for (size_t off = 0; off < len; off += 48) {
     char line[2 * 48 + 1] = {};
     unsigned k = 0;
     for (size_t i = off; i < len && i < off + 48; ++i) {
-      line[k++] = digits[p[i] >> 4];
-      line[k++] = digits[p[i] & 15];
+      line[k++] = digits[payload[i] >> 4];
+      line[k++] = digits[payload[i] & 15];
     }
     line[k] = 0;
     ILOG(kMissing, "SIOC%cA80211 type=%u len=%u off=%u data=%s", dir, type, req.req_len,
@@ -977,14 +979,19 @@ Sys handle_set_a80211(const A80211Req& req) {
       if (!req.req_data || !req.req_len) return Sys::ok();
       if (req.req_len > kMaxSsidBytes) return Sys::ok();
       if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
-      stage_ssid(gp<uint8_t>(req.req_data), req.req_len);
-      ILOG(kMissing, "wifi ssid=%.*s", static_cast<int>(req.req_len), gp<uint8_t>(req.req_data));
+      uint8_t ssid[kMaxSsidBytes] = {};
+      if (!trap::copy_in(ssid, req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
+      stage_ssid(ssid, req.req_len);
+      ILOG(kMissing, "wifi ssid=%.*s", static_cast<int>(req.req_len),
+           reinterpret_cast<const char*>(ssid));
       return Sys::ok();
     }
     case 3: {  // CIPHER_KEY: the passphrase itself, when the firmware sends it here
       if (!req.req_data || !req.req_len || req.req_len > kMaxPskBytes) return Sys::ok();
       if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
-      stage_psk(gp<uint8_t>(req.req_data), req.req_len);
+      uint8_t psk[kMaxPskBytes] = {};
+      if (!trap::copy_in(psk, req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
+      stage_psk(psk, req.req_len);
       ILOG(kMissing, "wifi psk len=%u", req.req_len);
       return Sys::ok();
     }
@@ -1137,9 +1144,12 @@ Sys handle_set_a80211(const A80211Req& req) {
     default:
       // The passphrase arrives under a private ioctl number this firmware names its own way;
       // keep a payload shaped like one for the ASSOCIATE that follows. Never logged.
-      if (req.req_data && vm::range_in_guest(req.req_data, req.req_len) &&
-          passphrase_shaped(gp<uint8_t>(req.req_data), req.req_len))
-        stage_psk(gp<uint8_t>(req.req_data), req.req_len);
+      if (req.req_data && req.req_len && req.req_len <= kMaxPskBytes &&
+          vm::range_in_guest(req.req_data, req.req_len)) {
+        uint8_t shaped[kMaxPskBytes] = {};
+        if (trap::copy_in(shaped, req.req_data, req.req_len) && passphrase_shaped(shaped, req.req_len))
+          stage_psk(shaped, req.req_len);
+      }
       // Unknown types are where a join can hide: keep the head of the payload, which is
       // enough to recognise an SSID or a passphrase.
       ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
