@@ -130,6 +130,9 @@ APConnectivityHelperCopyCurrentWiFiNetworkInfo:1236: got error -72205/0xFFFEE5F3
   wireless receiver and stream the display"，50 文件 +3879/−161），配套 #4213（Wireless iAP 蓝牙传输）、
   #4136（AirPlay 镜像）、#4217/#4288（触控）、#4186（扫描表）、#4398（wifi copy_in/copy_out）。
   **本 fork 落后 `upstream/main` 116 个提交。**
+  > 2026-12-23 更新：已合并到 `cp/upstream-0.13`（`upstream/main 248d7c4d`，实际 122 个提交）。
+  > 该系列的 Java 层**未采用**（建在我们要丢弃的蓝牙栈上），内核侧 `g_carplay=false` 时惰性，
+  > 详见 `docs/upstream-merge.md` §8。本文 Track C 的判断不变。
 - #4291 的设计与本卡点直接相关：
   - `BluetoothHandoff.java` 只解析 `0x5703`/`0x4301`，**只有完整的 `0x4301`（带 host+port）才触发入网**：
     "Only CarPlayStartSession has a complete endpoint. An earlier Wi-Fi configuration alone must not
@@ -223,7 +226,7 @@ DiPlay 成功现场与 smartBox 现场客体都没发布（无 43621 / `listen`�
 
 ### Track C —— 与上游对齐（中期）
 
-**C1. 评估合并上游 #4291 系列**（落后 116 个提交）。可借鉴 / 需小心：
+**C1. 评估合并上游 #4291 系列**（落后 116 个提交；**2026-12-23 已合并内核侧，Java 层未采用**）。可借鉴 / 需小心：
 - 借鉴：`Report.carplay_peer/carplay_session` + `kCmdApproveCarPlay`/`kCmdLeaveCarPlay` 的
   "请求代数 + 客体可取消"协议；`bind_carplay_socket()` 只对 airplayd 生效并随会话撤销；
   `bsd_if` 把 CarPlay 链路地址作为 en0 第一个地址；`H264H7.videoencoder` 插件式编码器。

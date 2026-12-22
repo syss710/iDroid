@@ -206,3 +206,69 @@ VERSION_CODE=NNN VERSION_NAME=0.10-umNNN IDROID_APP_ID=dev.idroid.panel.fork sh 
 ### 仍然缺的可选件
 
 `build-gamepad.sh` 与 `build/guest-installer/idroid-mac-input` 没构建，APK 里没有手柄反馈与 macOS 输入注入。iOS + CarPlay 的回归不需要它们。
+
+## 8. 第二次合并（2026-12-23，`upstream/main` = `248d7c4d`）
+
+从 `5f902f64` 分出 `cp/upstream-0.13`，先落地 `docs/carplay-smartbox-plan.md`（`589ba70c`），
+再合并 `upstream/main 248d7c4d`（`bf842933`），随后 `ec4a28d7` 修内核。
+
+| 项 | 值 |
+|---|---|
+| 上游新增 | **122 个提交 / 668 文件**（`+41522 −22383`） |
+| 本侧新增 | 110 个提交 |
+| 两侧都动的文件 | 46 个 |
+| **实际冲突** | **23 个文件 / 30 个冲突块**（上次 27/63） |
+| 合并结果 | 651 文件，`+39087 −22431` |
+
+### 8.1 三条必须记住的决定
+
+1. **`kCmdJoin` 重编号为 4**。两边都占了 2：我方 `kCmdJoin`，上游 `kCmdLeaveCarPlay`。
+   `wifi.h` / `hostlink.cpp` / `WifiLink.java` / `wifitest.cpp` 必须同版本一起动，否则客体发出的
+   入网请求会被面板当成"撤销 CarPlay"。
+2. **不采用上游 #4291 的 Java 层**（`BluetoothHandoff`/`CarPlay`/`CarPlayRoute`/
+   `BluetoothRfcommClient`/`BluetoothCarPlay`/`BluetoothRfcomm`，连带 `tests/android` 两个测试）。
+   它建在我们要丢弃的上游蓝牙栈上，且只在完整 `0x4301` 时入网——对只发 `0x5703` 的盒子无效。
+   `Kernel.java` 不传 `--carplay`/`--carplay-bluetooth`，`GuestFiles` 不向 fwprep 要 `-carplay`
+   （我方 launchd 列表已让 `carkitd`/`caraccessoryd` 按需）。`g_carplay=false` 时上游内核侧
+   `carplay_link()`/`bind_carplay_socket()` 全部惰性，不影响我方两条入网路径。
+3. **`WifiLink` 报告里上游那两个 CarPlay 字继续写 0**（`carplay_peer`/`carplay_session`），
+   所以内核的审批协议永不启动。
+
+### 8.2 冲突处置
+
+| 类别 | 文件 | 处置 |
+|---|---|---|
+| CarPlay 语义 | `kernel/wifi.h`、`kernel/wifi.cpp`、`WifiLink.java`、`kernel/bsd_net.cpp` | 保我方 join 链路；accessory 路由重写到上游 `iovs`/`bind_guest` |
+| HID | `kernel/iokit.cpp`（5 块） | 保 `HidTable`/`HidHold`/`hid_at` 与 `carplaytouch` 虚拟屏；**并从自动合并区域摘掉**上游 `g_car_touch` 节点、shm 触屏队列、`create_car_touch`/`close_user_device`，避免两套路径重复投递触点 |
+| 蓝牙 | `kernel/bluetooth.{cpp,h}`、`BluetoothLink.java`、7 个 modify/delete | 全取我方；上游 `Bluetooth*` 不引入 |
+| 机械 | `main.cpp`、`bsd.cpp`、`Kernel.java`、`MainActivity.java`、`test-host.sh`、`wifitest.cpp`、`cache.go`、`registry.go` | 并集：收上游 `--rcv-spin`、`range_in_guest` 校验、tv 分支、`--wrap=fopen`；`phoneCachePatchVersion` 升 `phone-13`（上游 HEVC 限速 + 我方编码器适配器/关键帧请求，地址不重叠） |
+
+### 8.3 合并暴露的既有缺陷（已修）
+
+- **`gp<T>()` 残留**：上游把它换成 `copy_in/copy_out`，我方 20 处调用（`bsd_net.cpp` 2 处、
+  `wifi.cpp` 6 处，另有多处随区域被替换）导致 ikernel 编译失败。改为 `trap::copy_in` 读入宿主
+  副本，顺带消除"校验后 guest 解除映射"的时间窗。
+- **`TestCarPlayJobs` 断言与 fork 策略相反**：上游要求不传 `-carplay` 时禁用 `carkitd`/
+  `caraccessoryd`，我方自 `2dff27f2` 起始终按需。测试改为断言我方策略。
+- **`syncRestoredJobs` 反复重写缓存**：把"本就按需"的标签当成缺失、每次从 `.orig` 回填，
+  导致 `-carplay` 每次启动都重写 launchd 缓存。已让这类标签记为已有（只剥残留 eager 键）。
+
+### 8.4 验证
+
+| 检查 | 结果 |
+|---|---|
+| ikernel（aarch64 android） | 通过（修 `gp` 后） |
+| fwprep（Go 全量，经 `with-apfs.sh`） | 全绿（54s） |
+| 6 个 guest 组件 + airplay | 通过 |
+| GPU 序列 `gpu-sources.sh` | `reims-vgpu`/`metal2vulkan` 均 `matches` |
+| lib/bundle/host | 通过 |
+| Turnip（`PANVK=none`） | 通过 |
+| Java（build-apk 的 javac） | 通过 |
+| 宿主机 Python 测试（wifi_link/carplay_request/bluetooth_inquiry） | 通过 |
+| APK | `dev.idroid.panel.fork` `0.12.0-149-gec4a28d7`(1647)，39.9 MB，无缺件警告 |
+| 装机 | **未做**：手机掉线（`adb connect` refused） |
+
+### 8.5 仍然故意背离上游
+
+蓝牙栈（iHCI 传输 + iAP2 over RFCOMM）、HID arena、`_carplay-ctrl` 未发布、上游无线 CarPlay
+的 Java 层与内核 CarPlay 审批协议。代价：上游每碰这些区域，下次合并仍要手工挡回去。
