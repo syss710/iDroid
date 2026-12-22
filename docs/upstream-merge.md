@@ -266,7 +266,7 @@ VERSION_CODE=NNN VERSION_NAME=0.10-umNNN IDROID_APP_ID=dev.idroid.panel.fork sh 
 | Java（build-apk 的 javac） | 通过 |
 | 宿主机 Python 测试（wifi_link/carplay_request/bluetooth_inquiry） | 通过 |
 | APK | `dev.idroid.panel.fork` `0.12.0-149-gec4a28d7`(1647)，39.9 MB，无缺件警告 |
-| 装机 | **未做**：手机掉线（`adb connect` refused） |
+| 装机 | 通过：`0.12.0-150-gb00dc8ba`(1648) 装到 2410DPN6CC / Android 17；启动无崩溃，客体 iOS 渲染正常（设置→蓝牙页，蓝牙开关可用），`carplaytouch` 等 HID 服务被 backboardd 接上，Wi-Fi 桥有报告 |
 
 ### 8.5 仍然故意背离上游
 
